@@ -143,7 +143,7 @@ func (s *Service) checkProfiles(ctx context.Context, ids []string) error {
 }
 
 var kinds = []string{"trustpositif_domains", "trustpositif_ips", "url_domains", "url_ips",
-	"manual_domains", "manual_ips", "whitelist", "rpz_domains"}
+	"manual_domains", "manual_ips", "whitelist", "whitelist_url", "rpz_domains"}
 
 func validURL(s string) bool {
 	u, err := url.Parse(s)

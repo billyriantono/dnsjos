@@ -55,6 +55,7 @@ const KINDS: Record<BlocklistSourceKind, string> = {
   manual_ips: 'Manual IPs',
   rpz_domains: 'RPZ slave',
   whitelist: 'Whitelist',
+  whitelist_url: 'Whitelist — URL',
 }
 const isManual = (k: BlocklistSourceKind) => k === 'manual_domains' || k === 'manual_ips' || k === 'whitelist'
 const isSlave = (k: BlocklistSourceKind) => k === 'rpz_domains'

@@ -20,9 +20,10 @@ CREATE TABLE rpz_upstreams (
 );
 
 -- The RPZ slave writes its transferred domains into a source of kind rpz_domains, so the
--- source kind check must allow it. Fresh installs get the kind from 0001.
+-- source kind check must allow it. Keep every kind added before it, including
+-- 'whitelist_url' from 0016, or existing whitelist URL sources fail the new check.
 ALTER TABLE blocklist_sources DROP CONSTRAINT IF EXISTS blocklist_sources_kind_check;
 ALTER TABLE blocklist_sources ADD CONSTRAINT blocklist_sources_kind_check CHECK (kind IN (
     'trustpositif_domains', 'trustpositif_ips', 'url_domains', 'url_ips',
-    'rpz_domains', 'manual_domains', 'manual_ips', 'whitelist'
+    'rpz_domains', 'manual_domains', 'manual_ips', 'whitelist', 'whitelist_url'
 ));
