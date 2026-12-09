@@ -137,9 +137,6 @@ func TestRollingDnsdist(t *testing.T) {
 	a := e.node("ns-a", "2.0.0-1", 100000)
 	b := e.node("ns-b", "2.0.0-1", 100)
 	e.node("ns-c", "2.0.1-1", 0) // already at the target
-	for i := range 5 {           // ns-b: 10 qps in the 5 minutes before its upgrade starts
-		e.run("INSERT INTO metrics_minutely (node_id, ts, queries) VALUES ($1, $2, 600)", b, e.now.Add(-time.Duration(i+1)*time.Minute))
-	}
 	dns := func(target string, ids ...string) api.UpgradeRunCreate {
 		return api.UpgradeRunCreate{Kind: api.UpgradeDnsdist, TargetVersion: target, NodeIDs: ids}
 	}
@@ -183,18 +180,12 @@ func TestRollingDnsdist(t *testing.T) {
 	}
 	e.now = e.now.Add(10 * time.Second)
 	e.heartbeat(b, "online", "2.0.1-1", "1.0", &api.UpgradeResult{Kind: api.UpgradeDnsdist, From: "2.0.0-1", To: "2.0.1-1", OK: true, At: started.Add(15 * time.Second)})
+	e.run(`UPDATE nodes SET last_heartbeat = '{"dns_probe": "127.0.0.1:53 answered SERVFAIL"}' WHERE id = $1`, b)
 	e.tick()
-	if u = e.get(u.ID); u.Steps[1].Status != api.StepRunning || !strings.Contains(u.Steps[1].Message, "measuring qps") {
-		t.Fatalf("qps not measurable yet: %+v", u.Steps[1])
+	if u = e.get(u.ID); u.Steps[1].Status != api.StepRunning || !strings.Contains(u.Steps[1].Message, "test query failed: 127.0.0.1:53 answered SERVFAIL") {
+		t.Fatalf("probe failing: %+v", u.Steps[1])
 	}
-	e.now = started.Add(2 * time.Minute)
-	e.heartbeat(b, "online", "2.0.1-1", "1.0", &api.UpgradeResult{Kind: api.UpgradeDnsdist, OK: true, At: started.Add(15 * time.Second)})
-	e.run("INSERT INTO metrics_minutely (node_id, ts, queries) VALUES ($1, $2, 120)", b, started.Add(time.Minute))
-	e.tick()
-	if u = e.get(u.ID); u.Steps[1].Status != api.StepRunning || !strings.Contains(u.Steps[1].Message, "qps 2.0") {
-		t.Fatalf("qps too low: %+v", u.Steps[1])
-	}
-	e.run("UPDATE metrics_minutely SET queries = 400 WHERE node_id = $1 AND ts = $2", b, started.Add(time.Minute))
+	e.run(`UPDATE nodes SET last_heartbeat = '{}' WHERE id = $1`, b)
 	e.tick() // ns-b healthy → ns-a started in the same tick
 	if u = e.get(u.ID); statuses(u) != "running ns-c=skipped,ns-b=ok,ns-a=running" {
 		t.Fatalf("tick ns-b ok: %s", statuses(u))

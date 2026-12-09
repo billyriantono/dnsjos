@@ -407,10 +407,13 @@ orchestrator (§18) instead of to every node at once:
   No node on the profile → a plain publish.
 * A step clears the node's pin; its next heartbeat ack announces the new version (≤ one
   heartbeat interval). Health gate: the node reports `applied_config_version` = the
-  version it is now served, is `online`, has a heartbeat newer than the step start, and
-  its qps is back (the same qps gate as dnsdist upgrades — an apply restarts dnsdist).
-  An `apply_error` in its heartbeat fails the step at once (the node was online when the
-  step started, so the error is from this version; the agent already rolled back).
+  version it is now served, is `online` (or degraded only by some — not all — backends
+  down: a dead upstream is not the config's doing), has a heartbeat newer than the step
+  start, and that heartbeat's `dns_probe` is empty: the agent's test query (`. NS` to its
+  first Do53 listener over loopback, so the ACL must admit loopback) got NOERROR/NXDOMAIN.
+  Node qps is not used: clients may have moved to another node meanwhile. An
+  `apply_error` naming this version fails the step at once (the agent already rolled
+  back); one naming an older version is left over from before the step and waited out.
 * A failed step (error or 10 min gate timeout) pins the node back to `from_version` and
   pauses the run. Resume retries that node; abort leaves every node the run has not
   reached on its pin.
@@ -1242,7 +1245,8 @@ one is healthy again.
 * **Fleet rolling upgrade** (panel orchestrator, `upgrade_runs` + `upgrade_run_steps`
   tables): admin picks target version + node order (default: least busy first), panel
   sends the command to node 1, waits until it reports the target version, dnsdist running,
-  no apply/upgrade error, all backends up, and its qps recovers (health gate, timeout
+  no apply/upgrade error, not all backends down, and its test query (`dns_probe`) gets a
+  proper reply (health gate, timeout
   10 min) — then node 2, … Any failure pauses the run (admin can resume/abort). Never more
   than one node upgrading at a time; refuse to start when any node is offline/degraded.
 * **Agent self-upgrade** `{"type": "upgrade_agent"}`: download `/dl/agent/linux/<arch>`,

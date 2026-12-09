@@ -396,6 +396,19 @@ func (a *agent) webURL() string {
 	return "http://" + loopback(listen)
 }
 
+// probeAddr is the first Do53 listener, reached over loopback ("" when Do53 is off).
+// The client ACL must admit loopback (the default ACL does).
+func (a *agent) probeAddr() string {
+	l := api.DefaultConfigSpec().Listen.Do53
+	if c := a.config(); c != nil {
+		l = c.Spec.Listen.Do53
+	}
+	if !l.Enabled || len(l.Addresses) == 0 {
+		return ""
+	}
+	return loopback(l.Addresses[0])
+}
+
 // loopback maps a wildcard listen address to the loopback address of its family.
 func loopback(listen string) string {
 	if ap, err := netip.ParseAddrPort(listen); err == nil && ap.Addr().IsUnspecified() {
@@ -416,6 +429,9 @@ func (a *agent) collectHeartbeat(ctx context.Context) *api.Heartbeat {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	collect.Dnsdist(cctx, dnsdist.Web{URL: a.webURL(), APIKey: a.sec.WebAPIKey}, hb)
+	if addr := a.probeAddr(); hb.DnsdistRunning && addr != "" {
+		hb.DNSProbe = collect.Probe(cctx, addr)
+	}
 	cancel()
 	a.mu.Lock()
 	hb.DnsdistVersion, hb.AppliedConfigVersion, hb.ApplyError, hb.BlocklistError = a.dnsdistVer, a.applied, a.applyErr, a.blErr

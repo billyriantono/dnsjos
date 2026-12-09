@@ -153,12 +153,15 @@ func (s *svc) get(w http.ResponseWriter, r *http.Request) {
 // A node with a running step of run ownRun counts only by its status (resuming a paused
 // run while its own node upgrades). Offline nodes serve nothing, so they count only while
 // they have a step of run ownRun still to do; a config rollout ignores them entirely (their
-// step is skipped). Callers hold db.LockUpgrades.
+// step is skipped). A config rollout also runs over degraded nodes: a dead backend degrades
+// every node, and the publish that removes it must not be blocked by the damage it repairs
+// (the health gate still wants each node online on the new version before the next).
+// Callers hold db.LockUpgrades.
 func notReady(ctx context.Context, q db.Querier, ownRun int64, config bool) error {
-	rows, _ := q.Query(ctx, `SELECT n.name || ' (' || CASE WHEN n.status <> 'online' THEN n.status ELSE 'upgrading' END || ')'
+	rows, _ := q.Query(ctx, `SELECT n.name || ' (' || CASE WHEN n.status = 'online' OR $2 AND n.status = 'degraded' THEN 'upgrading' ELSE n.status END || ')'
 		FROM nodes n WHERE n.deleted_at IS NULL AND NOT (n.status = 'offline' AND ($2 OR NOT EXISTS (SELECT 1
 			FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status IN ('pending', 'running'))))
-		AND (n.status <> 'online'
+		AND (n.status <> 'online' AND NOT ($2 AND n.status = 'degraded')
 			OR NOT EXISTS (SELECT 1 FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status = 'running')
 			AND (coalesce((n.last_heartbeat->>'upgrade_in_progress')::bool, false)
 			OR EXISTS (SELECT 1 FROM node_commands c WHERE c.node_id = n.id

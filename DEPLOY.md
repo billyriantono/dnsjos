@@ -304,8 +304,9 @@ so take a database backup before upgrades that add migrations
 ### 8.2 Upgrade agents and dnsdist
 
 **Upgrades → New run** (kind `agent` or `dnsdist`). It runs one node at a time, least busy
-first. Each step waits until the node is online, reports the target version and its
-traffic is back. A failure pauses the run.
+first. Each step waits until the node reports the target version, is online (some
+backends down is tolerated, all down is not) and a test query to its dnsdist gets a
+proper reply. A failure pauses the run.
 
 ### 8.3 Change configuration
 
