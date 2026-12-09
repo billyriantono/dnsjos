@@ -153,22 +153,43 @@ func (s *svc) get(w http.ResponseWriter, r *http.Request) {
 // A node with a running step of run ownRun counts only by its status (resuming a paused
 // run while its own node upgrades). Offline nodes serve nothing, so they count only while
 // they have a step of run ownRun still to do; a config rollout ignores them entirely (their
-// step is skipped). A config rollout also runs over degraded nodes: a dead backend degrades
-// every node, and the publish that removes it must not be blocked by the damage it repairs
-// (the health gate still wants each node online on the new version before the next).
+// step is skipped). A node degraded only by some (not all) backends down still serves
+// and does not block (degradedBy). A config rollout runs over any degraded node: the
+// publish that fixes a broken config or a dead backend must not be blocked by the damage
+// it repairs (the health gate still checks each node on the new version before the next).
 // Callers hold db.LockUpgrades.
 func notReady(ctx context.Context, q db.Querier, ownRun int64, config bool) error {
-	rows, _ := q.Query(ctx, `SELECT n.name || ' (' || CASE WHEN n.status = 'online' OR $2 AND n.status = 'degraded' THEN 'upgrading' ELSE n.status END || ')'
-		FROM nodes n WHERE n.deleted_at IS NULL AND NOT (n.status = 'offline' AND ($2 OR NOT EXISTS (SELECT 1
-			FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status IN ('pending', 'running'))))
-		AND (n.status <> 'online' AND NOT ($2 AND n.status = 'degraded')
-			OR NOT EXISTS (SELECT 1 FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status = 'running')
+	rows, err := q.Query(ctx, `SELECT n.name, n.status, n.last_heartbeat,
+			NOT EXISTS (SELECT 1 FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status = 'running')
 			AND (coalesce((n.last_heartbeat->>'upgrade_in_progress')::bool, false)
 			OR EXISTS (SELECT 1 FROM node_commands c WHERE c.node_id = n.id
 				AND (c.type LIKE 'upgrade\_%' OR c.type = 'set_dnsdist_series') AND c.acked_at IS NULL
-				AND (c.delivered_at IS NULL OR n.last_seen_at IS NULL OR c.delivered_at >= n.last_seen_at))))
+				AND (c.delivered_at IS NULL OR n.last_seen_at IS NULL OR c.delivered_at >= n.last_seen_at)))
+		FROM nodes n WHERE n.deleted_at IS NULL AND NOT (n.status = 'offline' AND ($2 OR NOT EXISTS (SELECT 1
+			FROM upgrade_run_steps s WHERE s.run_id = $1 AND s.node_id = n.id AND s.status IN ('pending', 'running'))))
 		ORDER BY n.name`, ownRun, config)
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var names []string
+	var name, status string
+	var hb *api.Heartbeat
+	var upgrading bool
+	_, err = pgx.ForEachRow(rows, []any{&name, &status, &hb, &upgrading}, func() error {
+		switch cause := degradedBy(hb); {
+		case status == api.NodeDegraded && (config || cause == ""): // still serving (see above)
+		case status == api.NodeDegraded:
+			names = append(names, name+" (degraded: "+cause+")")
+			return nil
+		case status != api.NodeOnline:
+			names = append(names, name+" ("+status+")")
+			return nil
+		}
+		if upgrading {
+			names = append(names, name+" (upgrading)")
+		}
+		return nil
+	})
 	if err == nil && len(names) > 0 {
 		err = &httpErr{http.StatusConflict, "nodes_not_ready", "nodes not ready: " + strings.Join(names, ", ")}
 	}

@@ -20,3 +20,21 @@ func TestDegradedBy(t *testing.T) {
 		}
 	}
 }
+
+// dns1 sees one upstream down: it still serves, so it must not block a run on the others.
+func TestPartlyDegradedNodeDoesNotBlockRun(t *testing.T) {
+	e := setup(t)
+	a := e.node("ns-a", "2.0.0-1", 100)
+	b := e.node("ns-b", "2.0.0-1", 100)
+	agentRun := api.UpgradeRunCreate{Kind: api.UpgradeAgent, TargetVersion: "1.1", NodeIDs: []string{b}}
+	e.run(`UPDATE nodes SET status = 'degraded', last_heartbeat = '{"dnsdist_running": true,
+		"backends": [{"name": "up1", "state": "up"}, {"name": "dead", "state": "down"}]}' WHERE id = $1`, a)
+	var u api.UpgradeRun
+	e.call(201, "POST", "/api/v1/upgrades", agentRun, &u)
+	e.call(200, "POST", "/api/v1/upgrades/"+itoa(u.ID)+"/abort", nil, nil)
+
+	e.run(`UPDATE nodes SET last_heartbeat = '{"dnsdist_running": true, "backends": [{"name": "dead", "state": "down"}]}' WHERE id = $1`, a)
+	if eb := e.call(409, "POST", "/api/v1/upgrades", agentRun, nil); eb.Error.Message != "nodes not ready: ns-a (degraded: all backends down (dead))" {
+		t.Fatal(eb.Error.Message)
+	}
+}

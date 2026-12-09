@@ -1248,7 +1248,8 @@ one is healthy again.
   no apply/upgrade error, not all backends down, and its test query (`dns_probe`) gets a
   proper reply (health gate, timeout
   10 min) — then node 2, … Any failure pauses the run (admin can resume/abort). Never more
-  than one node upgrading at a time; refuse to start when any node is offline/degraded.
+  than one node upgrading at a time; refuse to start when any node is offline or degraded
+  (a node degraded only by some — not all — backends down still serves and does not block).
 * **Agent self-upgrade** `{"type": "upgrade_agent"}`: download `/dl/agent/linux/<arch>`,
   verify sha256, atomically replace `/usr/local/bin/dnsjos-agent`, exit so systemd restarts
   it; the panel shows agent version vs the panel's embedded agent version and offers a

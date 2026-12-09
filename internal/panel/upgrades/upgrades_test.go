@@ -148,7 +148,7 @@ func TestRollingDnsdist(t *testing.T) {
 		}
 	}
 	e.run("UPDATE nodes SET status = 'degraded' WHERE id = $1", a)
-	if eb := e.call(409, "POST", "/api/v1/upgrades", dns("2.0.1-1"), nil); eb.Error.Code != "nodes_not_ready" || !strings.Contains(eb.Error.Message, "ns-a (degraded)") {
+	if eb := e.call(409, "POST", "/api/v1/upgrades", dns("2.0.1-1"), nil); eb.Error.Code != "nodes_not_ready" || !strings.Contains(eb.Error.Message, "ns-a (degraded: ") {
 		t.Fatalf("not ready: %+v", eb)
 	}
 	e.run("UPDATE nodes SET status = 'online' WHERE id = $1", a)
