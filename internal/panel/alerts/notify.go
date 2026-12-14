@@ -194,7 +194,9 @@ func link(rule, subject string) string {
 		return "/nodes/" + subject
 	case ruleRecursorOffline, ruleRecursorDegraded:
 		return "/recursors/" + subject
-	case ruleTrafficDrop, ruleNXDomainHigh, ruleServfailHigh:
+	case ruleNXDomainHigh: // the clients getting them; the page falls back to names when tracking is off
+		return "/analytics?range=today&kind=nxdomain_clients&node=" + subject
+	case ruleTrafficDrop, ruleServfailHigh:
 		return "/analytics?range=today&node=" + subject
 	case ruleBlockedDrop:
 		return "/reports"

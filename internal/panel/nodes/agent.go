@@ -111,6 +111,7 @@ func (s *svc) config(w http.ResponseWriter, r *http.Request) {
 	out := api.AgentConfig{AllowlistVersion: al.Version,
 		Version: e.version, Spec: spec, Profile: e.profile,
 		PollIntervalS: set.AgentPollIntervalS, HeartbeatIntervalS: set.AgentHeartbeatIntervalS,
+		ClientTracking: set.AnalyticsClientTracking,
 	}
 	if sha != "" {
 		out.Blocklist = api.BlocklistRef{SHA256: sha, Size: size, URL: "/agent/v1/blocklist"}

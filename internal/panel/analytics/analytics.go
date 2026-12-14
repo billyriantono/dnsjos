@@ -21,6 +21,7 @@ import (
 const (
 	maxItemsPerKind = 50_000 // = the largest allowed top_k
 	keepPerGroup    = 1000   // rows kept per (day, node, kind) once the day is over
+	clientDays      = 30     // client addresses (kind nxdomain_clients) are kept this many days
 )
 
 type svc struct{ d *app.Deps }
@@ -66,6 +67,10 @@ func (s *svc) ingest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid_batch", err.Error())
 		return
+	}
+	if !s.d.Settings.Get().AnalyticsClientTracking { // an agent that has not seen "off" yet
+		delete(b.Tops, api.AnalyticsNXDomainClients)
+		delete(b.Evicted, api.AnalyticsNXDomainClients)
 	}
 	// Out-of-range days are dropped, not rejected: the agent would retry a spooled batch forever.
 	day, _ := time.Parse(time.DateOnly, b.Day)
@@ -233,8 +238,13 @@ func (s *svc) trim(ctx context.Context) error {
 	return nil
 }
 
-// retention drops days older than analytics_retention_days (< 1 disables it).
+// retention drops days older than analytics_retention_days (< 1 disables it), and client
+// addresses older than clientDays.
 func (s *svc) retention(ctx context.Context) error {
+	if _, err := s.d.Pool.Exec(ctx, "DELETE FROM analytics_top_daily WHERE day < current_date - $1::int AND kind = $2",
+		clientDays, api.AnalyticsNXDomainClients); err != nil {
+		return fmt.Errorf("retention clients: %w", err)
+	}
 	days := s.d.Settings.Get().AnalyticsRetentionDays
 	if days < 1 {
 		return nil

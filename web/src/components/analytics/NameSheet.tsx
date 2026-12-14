@@ -14,6 +14,7 @@ const WHAT: Record<AnalyticsKind, { label: string; color: string }> = {
   queried_grouped: { label: 'Queries', color: 'var(--chart-4)' },
   nxdomain: { label: 'NXDOMAIN answers', color: 'var(--chart-2)' },
   servfail: { label: 'SERVFAIL answers', color: 'var(--chart-3)' },
+  nxdomain_clients: { label: 'NXDOMAIN answers', color: 'var(--chart-2)' },
 }
 
 const dayLabel = (d: string) => new Date(`${d}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })

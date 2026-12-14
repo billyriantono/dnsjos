@@ -97,8 +97,11 @@ func configVersion(v int, profileKey string, overrides []byte) int {
 	return v*100000 + int(h.Sum32()%99999) + 1
 }
 
-// profileKeySQL is configVersion's profileKey for the joined config_profiles p.
-const profileKeySQL = `CASE WHEN p.name = 'default' THEN '' ELSE p.id::text END`
+// profileKeySQL is configVersion's profileKey for the joined config_profiles p. Turning
+// client tracking off (AgentConfig.ClientTracking) changes it too, so every agent fetches
+// its config again; on (the default) leaves the versions as they were.
+const profileKeySQL = `CASE WHEN p.name = 'default' THEN '' ELSE p.id::text END ||
+	CASE WHEN (SELECT value FROM settings WHERE key = 'analytics_client_tracking') = 'false'::jsonb THEN '|no-clients' ELSE '' END`
 
 // currentBuild returns the CDB to serve one profile: the profile's newest ok build, or the
 // global build when the profile has none of its own (SPEC §7.1). An empty profileID asks

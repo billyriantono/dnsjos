@@ -22,6 +22,7 @@ func registerSettings(r *app.Router, d *app.Deps) {
 	// PUT decodes over the current values, so omitted fields keep their value.
 	r.Admin("PUT /api/v1/settings", func(w http.ResponseWriter, req *http.Request) {
 		s := d.Settings.Get()
+		tracking := s.AnalyticsClientTracking
 		if err := httpx.ReadJSON(req, &s, 16<<10); err != nil {
 			httpx.BadRequest(w, err.Error())
 			return
@@ -38,6 +39,11 @@ func registerSettings(r *app.Router, d *app.Deps) {
 				val, _ := json.Marshal(v.Field(i).Interface())
 				if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1, $2)
 					ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, key, val); err != nil {
+					return err
+				}
+			}
+			if tracking && !s.AnalyticsClientTracking { // off: the client addresses go too
+				if _, err := tx.Exec(ctx, "DELETE FROM analytics_top_daily WHERE kind = $1", api.AnalyticsNXDomainClients); err != nil {
 					return err
 				}
 			}

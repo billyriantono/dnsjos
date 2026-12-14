@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -222,5 +223,61 @@ func TestSpoolKeepsKey(t *testing.T) {
 	s.Flush(context.Background(), batches) // a new batch gets a new key
 	if len(keys) != 3 || keys[2] == keys[0] {
 		t.Fatalf("keys: %q", keys)
+	}
+}
+
+// The client address reaches the observer; IPv4-mapped IPv6 is unmapped.
+func TestServeClientAddress(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan string, 4)
+	go func() {
+		_ = Serve(ctx, l, func(_ time.Time, c netip.Addr, _ *dns.Msg) { got <- c.String() }, discard)
+	}()
+	at := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	var frames []*dt.Dnstap
+	for _, a := range [][]byte{
+		net.ParseIP("100.65.255.230").To4(),
+		net.ParseIP("100.65.255.231"), // 16-byte IPv4-mapped form
+		net.ParseIP("2001:db8::10"),
+		nil,
+	} {
+		f := frame(t, dt.Message_CLIENT_RESPONSE, "x.example.", dns.TypeA, at)
+		f.Message.QueryAddress = a
+		frames = append(frames, f)
+	}
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := dt.NewWriter(c, &dt.WriterOptions{Bidirectional: true, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := dt.NewEncoder(w)
+	for _, f := range frames {
+		if err := enc.Encode(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	var out []string
+	for range frames {
+		select {
+		case s := <-got:
+			out = append(out, s)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("got %v", out)
+		}
+	}
+	if strings.Join(out, " ") != "100.65.255.230 100.65.255.231 2001:db8::10 invalid IP" {
+		t.Fatalf("clients %v", out)
 	}
 }

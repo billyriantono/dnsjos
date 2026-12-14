@@ -1073,7 +1073,7 @@ Every body/response type below lives in `internal/shared/api` and is mirrored 1:
 | `GET /api/v1/api-tokens` · `POST` · `DELETE /api-tokens/{id}` | admin only: `List[APIToken{id,name,prefix,created_by_email,created_at,last_used_at,expires_at,revoked}]` (newest first, incl. revoked; never the secret) · `APITokenCreate{name,expires_in_days?}` (name 1..100 bytes, days 0..3650, 0/omitted = never; 400 otherwise) → 201 `APITokenCreated` (the entry plus `token`, returned only here) · revoke → 204 (404 unknown or already revoked). Audited as `api_token.create` / `api_token.revoke` |
 | `GET /api/v1/alerts` | viewer: `List[Alert{id,rule,subject,severity,summary,state,link,started_at,last_seen_at,resolved_at}]` — open alerts (critical first, newest first) then those resolved in the last 24 h; at most 200 (§21) |
 | `GET/PUT /api/v1/alerts/channels` · `POST /api/v1/alerts/test` | admin: `AlertChannels{enabled,telegram_chat_id,has_telegram_token,has_webhook,webhook_host,last_sent_at,last_error}` (secrets never returned) · `AlertChannelsUpdate{enabled?,telegram_bot_token?,telegram_chat_id?,webhook_url?}` (omitted = keep, `""` = remove; 400 for a malformed token/chat ID/URL, only one of token and chat ID, or `enabled` without a channel); audited as `alerts.channels.update` without secrets · test → `[]AlertTestResult{channel,ok,error?}` (400 when no channel is set) |
-| `GET/PUT /api/v1/settings` | `Settings` · PUT decodes over current values (partial body ok) → `Settings`; `blocklist_download_segments` 1..16 (§7.1), other ranges as in the UI; 400 otherwise |
+| `GET/PUT /api/v1/settings` | `Settings` · PUT decodes over current values (partial body ok) → `Settings`; `blocklist_download_segments` 1..16 (§7.1), other ranges as in the UI; 400 otherwise. `analytics_client_tracking` true → false also deletes stored client rows (§19) |
 | `GET /healthz` · `GET /readyz` (DB ping) | health |
 | `GET /api/v1/branding` | public: `Branding{name, tagline, assets}` — `assets` has every `api.BrandingAssets` key (`login_logo`, `navbar_light`, `navbar_dark`, `login_bg`, `login_bg_mobile`, `cloud`, `favicon_ico`, `icon_192`, `icon_512`, `apple_touch`), each `/branding/<file>?v=<mtime>` or `null` when the file is absent (§15) |
 | `GET /branding/{file}` | public: a file from `DNSJOS_BRAND_DIR`, only the names in `api.BrandingFiles` (correct `Content-Type`, `Cache-Control: public, max-age=86400`); anything else 404 |
@@ -1343,7 +1343,8 @@ one is healthy again.
 ## 19. Traffic analytics — top queried domains
 
 Complements §7/§9 (which only see *blocked* queries) with fleet-wide query analytics.
-No client addresses are collected or stored (top clients is a possible later option).
+Client addresses are counted only for NXDOMAIN answers, and only while the setting
+`analytics_client_tracking` is on (below: **Client tracking**).
 Types live in `internal/shared/api/analytics.go`.
 
 * **Config** (`ConfigSpec.analytics`, `api.Analytics`): `enabled` (default true),
@@ -1361,7 +1362,9 @@ Types live in `internal/shared/api/analytics.go`.
   (K = `top_k`) for the kinds (`api.AnalyticsKinds`):
   `queried` (raw qname), `queried_grouped` (registered domain via
   golang.org/x/net/publicsuffix EffectiveTLDPlusOne; names without one keep the raw name),
-  `nxdomain` (raw qname of NXDOMAIN answers), `servfail` (raw qname of SERVFAIL answers);
+  `nxdomain` (raw qname of NXDOMAIN answers), `servfail` (raw qname of SERVFAIL answers),
+  `nxdomain_clients` (client address of NXDOMAIN answers, K = `api.AnalyticsClientTopK`
+  = 100; only while `AgentConfig.client_tracking`);
   plus exact counters by qtype (`"A"`, `"AAAA"`, …, `TYPEn` when unknown) and rcode
   (`"NOERROR"`, `"NXDOMAIN"`, `"SERVFAIL"`, …), and total responses. Every 60 s the agent
   POSTs a batch to `POST /agent/v1/analytics` (with an Idempotency-Key, §8); unsent batches
@@ -1396,7 +1399,16 @@ Types live in `internal/shared/api/analytics.go`.
   newer one would be folded twice. A daily job trims each (day, node, kind) to the
   node's top 1000 plus any name in the fleet's top 1000 for that (day, kind) once the
   day is over. Retention: setting `analytics_retention_days` (default
-  400, in `api.Settings`).
+  400, in `api.Settings`); `nxdomain_clients` rows 30 days (`migrations/0021` adds the kind).
+* **Client tracking** (setting `analytics_client_tracking`, default true; `api.Settings`
+  → `AgentConfig.client_tracking`): the agent reads the client from the dnstap frame's
+  `query_address` (dnsdist fills it on `CLIENT_RESPONSE`) and counts NXDOMAIN answers per
+  IPv4 address or IPv6 /64 (`2001:db8:1:2::/64`) in its own sketch. No query names are
+  stored per client. Turning it on/off changes `configVersion` only while it is off (the
+  profile key gets `|no-clients`), so it reaches every agent on the next poll without a
+  fleet-wide refetch when it stays on. Off: agents stop counting (new sketch epoch), the
+  panel drops the kind from incoming batches and the PUT deletes every stored
+  `nxdomain_clients` row. The `nxdomain_high` alert links to this list (§21).
 * **API** (§10): `GET /api/v1/analytics` → `api.AnalyticsReport` — `by_day` has every day
   of the range (zeros included); `top[]` = `{rank (1-based), name, count, share,
   approximate}` summed over the selected nodes, where `share` = count / `total` for
@@ -1432,7 +1444,9 @@ Types live in `internal/shared/api/analytics.go`.
   for ranges of up to 2 days within the counters' retention; a table view of the chart;
   a nodes table (share, NX %, SF %, days, sparkline; click filters); kind tabs with
   "Group by" (each name / registered domain, plus pattern for NXDOMAIN) and drill-down
-  into a group; clicking a name opens its daily trend and node split; qtype/rcode
+  into a group; a **Clients** tab (kind `nxdomain_clients`, hidden and redirected to
+  NXDOMAIN while client tracking is off); clicking a name or client opens its daily trend
+  and node split; qtype/rcode
   breakdowns; CSV export. Node detail gets a compact "Top domains today" card. Counts
   from sampled nodes are marked approximate.
 

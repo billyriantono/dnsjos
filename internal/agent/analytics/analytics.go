@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -26,15 +27,22 @@ const (
 // v2, "cumulative") under a random epoch that is new on agent start, on day rollover
 // and when top_k changes, so the panel can fold an older epoch's counts away.
 type dayTops struct {
-	day, epoch string
+	day, epoch string // the client sketch exists only while client tracking is on
 	tops       map[string]*Sketch
 	sent       map[string]map[string]api.AnalyticsTopItem // kind → name → last item sent; ⊆ sketch after a flush
 }
 
-func newDayTops(day string, k int) *dayTops {
+func newDayTops(day string, k int, clients bool) *dayTops {
 	d := &dayTops{day: day, epoch: rand.Text(), tops: map[string]*Sketch{}, sent: map[string]map[string]api.AnalyticsTopItem{}}
 	for _, kind := range api.AnalyticsKinds {
-		d.tops[kind], d.sent[kind] = NewSketch(k), map[string]api.AnalyticsTopItem{}
+		size := k
+		if kind == api.AnalyticsNXDomainClients {
+			if !clients {
+				continue
+			}
+			size = min(k, api.AnalyticsClientTopK)
+		}
+		d.tops[kind], d.sent[kind] = NewSketch(size), map[string]api.AnalyticsTopItem{}
 	}
 	return d
 }
@@ -46,29 +54,31 @@ type Agg struct {
 
 	mu               sync.Mutex
 	rate, k          int
+	clients          bool // count NXDOMAIN answers per client
 	cur              *dayTops
 	total            int64
 	byQType, byRcode map[string]int64
 	finished         []api.AnalyticsBatch // flushed, not yet taken
 }
 
-// Configure sets the sample rate and sketch size (topK 0 = off); a change flushes so
-// every batch has one sample rate, and a new top_k starts a new sketch (and epoch).
-func (a *Agg) Configure(sampleRate, topK int) {
+// Configure sets the sample rate, sketch size (topK 0 = off) and client tracking; a change
+// flushes so every batch has one sample rate, and a new top_k or client setting starts new
+// sketches (and epoch).
+func (a *Agg) Configure(sampleRate, topK int, clients bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	sampleRate, topK = max(sampleRate, 1), max(topK, 0)
-	if sampleRate != a.rate || topK != a.k {
+	if sampleRate != a.rate || topK != a.k || clients != a.clients {
 		a.flush()
-		if topK != a.k {
+		if topK != a.k || clients != a.clients {
 			a.cur = nil
 		}
-		a.rate, a.k = sampleRate, topK
+		a.rate, a.k, a.clients = sampleRate, topK, clients
 	}
 }
 
 // Observe counts one dnstap response (a dnstap.Observer); queries are ignored.
-func (a *Agg) Observe(t time.Time, m *dns.Msg) {
+func (a *Agg) Observe(t time.Time, client netip.Addr, m *dns.Msg) {
 	if !m.Response {
 		return
 	}
@@ -89,10 +99,20 @@ func (a *Agg) Observe(t time.Time, m *dns.Msg) {
 	if loc == nil {
 		loc = time.Local
 	}
-	a.add(t.In(loc).Format(time.DateOnly), name, qtype, rcode)
+	a.add(t.In(loc).Format(time.DateOnly), name, qtype, rcode, client)
 }
 
-func (a *Agg) add(day, name, qtype, rcode string) {
+// clientKey is how a client is counted: an IPv4 address, or the /64 of an IPv6 one
+// (devices rotate addresses within it).
+func clientKey(c netip.Addr) string {
+	if c.Is6() {
+		p, _ := c.Prefix(64)
+		return p.String()
+	}
+	return c.String()
+}
+
+func (a *Agg) add(day, name, qtype, rcode string, client netip.Addr) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.k == 0 {
@@ -100,7 +120,7 @@ func (a *Agg) add(day, name, qtype, rcode string) {
 	}
 	if a.cur == nil || day > a.cur.day { // late messages of an ended day count for today
 		a.flush()
-		a.cur = newDayTops(day, a.k)
+		a.cur = newDayTops(day, a.k, a.clients)
 	}
 	if a.byQType == nil {
 		a.byQType, a.byRcode = map[string]int64{}, map[string]int64{}
@@ -122,6 +142,9 @@ func (a *Agg) add(day, name, qtype, rcode string) {
 	switch rcode {
 	case "NXDOMAIN":
 		d.tops[api.AnalyticsNXDomain].Add(name, n)
+		if sk := d.tops[api.AnalyticsNXDomainClients]; sk != nil && client.IsValid() {
+			sk.Add(clientKey(client), n)
+		}
 	case "SERVFAIL":
 		d.tops[api.AnalyticsServfail].Add(name, n)
 	}
@@ -165,6 +188,9 @@ func (a *Agg) flush() {
 	}
 	for _, kind := range api.AnalyticsKinds {
 		sk, sent := d.tops[kind], d.sent[kind]
+		if sk == nil {
+			continue
+		}
 		for _, it := range sk.Top() {
 			if sent[it.Name] != it {
 				sent[it.Name] = it

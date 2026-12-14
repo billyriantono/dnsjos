@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
 	"runtime"
 	"testing"
 	"time"
@@ -107,18 +108,18 @@ func msg(name string, qtype uint16, rcode int) *dns.Msg {
 func TestAgg(t *testing.T) {
 	a := &Agg{Loc: time.UTC}
 	d1 := time.Date(2026, 9, 26, 23, 59, 0, 0, time.UTC)
-	a.Observe(d1, msg("www.Example.com.", dns.TypeA, dns.RcodeSuccess)) // not configured: ignored
-	a.Configure(2, 100)
-	a.Observe(d1, msg("www.Example.com.", dns.TypeA, dns.RcodeSuccess))
-	a.Observe(d1, msg("mail.example.com.", dns.TypeAAAA, dns.RcodeSuccess))
-	a.Observe(d1, msg("nope.example.invalid.", dns.TypeA, dns.RcodeNameError))
-	a.Observe(d1, msg("broken.example.co.uk.", 65280, dns.RcodeServerFailure))
-	a.Observe(d1, msg(".", dns.TypeNS, dns.RcodeSuccess))
+	a.Observe(d1, netip.Addr{}, msg("www.Example.com.", dns.TypeA, dns.RcodeSuccess)) // not configured: ignored
+	a.Configure(2, 100, false)
+	a.Observe(d1, netip.Addr{}, msg("www.Example.com.", dns.TypeA, dns.RcodeSuccess))
+	a.Observe(d1, netip.Addr{}, msg("mail.example.com.", dns.TypeAAAA, dns.RcodeSuccess))
+	a.Observe(d1, netip.Addr{}, msg("nope.example.invalid.", dns.TypeA, dns.RcodeNameError))
+	a.Observe(d1, netip.Addr{}, msg("broken.example.co.uk.", 65280, dns.RcodeServerFailure))
+	a.Observe(d1, netip.Addr{}, msg(".", dns.TypeNS, dns.RcodeSuccess))
 	q := msg("query.example.", dns.TypeA, 0)
 	q.Response = false
-	a.Observe(d1, q) // queries are not counted
-	a.Observe(d1.Add(2*time.Minute), msg("next.example.org.", dns.TypeA, dns.RcodeSuccess))
-	a.Observe(d1, msg("late.example.org.", dns.TypeA, dns.RcodeSuccess)) // late: counts for the new day
+	a.Observe(d1, netip.Addr{}, q) // queries are not counted
+	a.Observe(d1.Add(2*time.Minute), netip.Addr{}, msg("next.example.org.", dns.TypeA, dns.RcodeSuccess))
+	a.Observe(d1, netip.Addr{}, msg("late.example.org.", dns.TypeA, dns.RcodeSuccess)) // late: counts for the new day
 
 	b := a.Take()
 	if len(b) != 2 || b[0].Day != "2026-09-26" || b[1].Day != "2026-09-27" {
@@ -161,14 +162,14 @@ func TestAgg(t *testing.T) {
 	}
 
 	// a sample-rate change closes the window: one rate per batch
-	a.Observe(d1.Add(time.Hour), msg("a.example.", dns.TypeA, 0))
-	a.Configure(1, 100)
-	a.Observe(d1.Add(time.Hour), msg("a.example.", dns.TypeA, 0))
+	a.Observe(d1.Add(time.Hour), netip.Addr{}, msg("a.example.", dns.TypeA, 0))
+	a.Configure(1, 100, false)
+	a.Observe(d1.Add(time.Hour), netip.Addr{}, msg("a.example.", dns.TypeA, 0))
 	if b := a.Take(); len(b) != 2 || b[0].SampleRate != 2 || b[0].Total != 2 || b[1].SampleRate != 1 || b[1].Total != 1 {
 		t.Fatalf("rate change: %+v", b)
 	}
-	a.Configure(1, 0) // off
-	a.Observe(d1.Add(time.Hour), msg("a.example.", dns.TypeA, 0))
+	a.Configure(1, 0, false) // off
+	a.Observe(d1.Add(time.Hour), netip.Addr{}, msg("a.example.", dns.TypeA, 0))
 	if b := a.Take(); len(b) != 0 {
 		t.Fatalf("disabled: %+v", b)
 	}
@@ -176,9 +177,9 @@ func TestAgg(t *testing.T) {
 
 func TestBatchesSplit(t *testing.T) {
 	a := &Agg{}
-	a.Configure(1, maxBatchItems+500)
+	a.Configure(1, maxBatchItems+500, false)
 	for i := range maxBatchItems + 500 {
-		a.add("2026-09-27", fmt.Sprintf("n%d.example%d.com", i, i), "A", "NOERROR")
+		a.add("2026-09-27", fmt.Sprintf("n%d.example%d.com", i, i), "A", "NOERROR", netip.Addr{})
 	}
 	b := a.Take()
 	total, items := int64(0), 0
@@ -201,9 +202,9 @@ func TestBatchesSplit(t *testing.T) {
 // TestBatchesByteBound: long names must not push a batch over api.AnalyticsMaxBody.
 func TestBatchesByteBound(t *testing.T) {
 	a := &Agg{}
-	a.Configure(1, maxBatchItems)
+	a.Configure(1, maxBatchItems, false)
 	for i := range maxBatchItems {
-		a.add("2026-09-27", fmt.Sprintf("%0240d.example", i), "A", "NXDOMAIN")
+		a.add("2026-09-27", fmt.Sprintf("%0240d.example", i), "A", "NXDOMAIN", netip.Addr{})
 	}
 	items := 0
 	for _, x := range a.Take() {
@@ -227,7 +228,7 @@ func TestBoundedMemory(t *testing.T) {
 	}
 	const k = 5000
 	a := &Agg{}
-	a.Configure(1, k)
+	a.Configure(1, k, false)
 	var before runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -237,7 +238,7 @@ func TestBoundedMemory(t *testing.T) {
 		if r.IntN(4) == 0 {
 			rc = "NXDOMAIN"
 		}
-		a.add("2026-09-27", fmt.Sprintf("%x.%x.example", r.Uint64(), r.Uint32()), "A", rc)
+		a.add("2026-09-27", fmt.Sprintf("%x.%x.example", r.Uint64(), r.Uint32()), "A", rc, netip.Addr{})
 	}
 	var after runtime.MemStats
 	runtime.GC()
@@ -262,22 +263,22 @@ func TestBoundedMemory(t *testing.T) {
 // epoch is stable within a day and new on rollover.
 func TestCumulative(t *testing.T) {
 	a := &Agg{}
-	a.Configure(1, 2)
+	a.Configure(1, 2, false)
 	day := "2026-09-27"
-	a.add(day, "a.example", "A", "NOERROR")
-	a.add(day, "a.example", "A", "NOERROR")
-	a.add(day, "b.example", "A", "NOERROR")
+	a.add(day, "a.example", "A", "NOERROR", netip.Addr{})
+	a.add(day, "a.example", "A", "NOERROR", netip.Addr{})
+	a.add(day, "b.example", "A", "NOERROR", netip.Addr{})
 	b1 := a.Take()
 	if len(b1) != 1 || b1[0].TopsMode != api.AnalyticsTopsCumulative || b1[0].Epoch == "" || b1[0].Total != 3 || b1[0].Validate() != nil {
 		t.Fatalf("first flush %+v", b1)
 	}
-	a.add(day, "a.example", "A", "NOERROR")
+	a.add(day, "a.example", "A", "NOERROR", netip.Addr{})
 	b2 := a.Take()
 	if len(b2) != 1 || b2[0].Epoch != b1[0].Epoch || b2[0].Total != 1 ||
 		fmt.Sprint(b2[0].Tops[api.AnalyticsQueried]) != "[{a.example 3 0}]" || len(b2[0].Evicted) != 0 {
 		t.Fatalf("second flush sends only the changed name, cumulatively: %+v", b2)
 	}
-	a.add(day, "c.example", "A", "NOERROR") // K = 2: evicts b.example (count 1)
+	a.add(day, "c.example", "A", "NOERROR", netip.Addr{}) // K = 2: evicts b.example (count 1)
 	b3 := a.Take()
 	if len(b3) != 1 || fmt.Sprint(b3[0].Tops[api.AnalyticsQueried]) != "[{c.example 2 1}]" ||
 		fmt.Sprint(b3[0].Evicted[api.AnalyticsQueried]) != "[b.example]" || b3[0].Validate() != nil {
@@ -286,15 +287,68 @@ func TestCumulative(t *testing.T) {
 	if b := a.Take(); len(b) != 0 {
 		t.Fatalf("nothing changed: %+v", b)
 	}
-	a.add("2026-09-28", "a.example", "A", "NOERROR")
+	a.add("2026-09-28", "a.example", "A", "NOERROR", netip.Addr{})
 	b4 := a.Take()
 	if len(b4) != 1 || b4[0].Day != "2026-09-28" || b4[0].Epoch == b1[0].Epoch ||
 		fmt.Sprint(b4[0].Tops[api.AnalyticsQueried]) != "[{a.example 1 0}]" {
 		t.Fatalf("rollover %+v", b4)
 	}
-	a.Configure(1, 3) // new sketch size: new epoch
-	a.add("2026-09-28", "a.example", "A", "NOERROR")
+	a.Configure(1, 3, false) // new sketch size: new epoch
+	a.add("2026-09-28", "a.example", "A", "NOERROR", netip.Addr{})
 	if b := a.Take(); len(b) != 1 || b[0].Epoch == b4[0].Epoch || fmt.Sprint(b[0].Tops[api.AnalyticsQueried]) != "[{a.example 1 0}]" {
 		t.Fatalf("top_k change %+v", b)
+	}
+}
+
+func TestClients(t *testing.T) {
+	a := &Agg{Loc: time.UTC}
+	d1 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	v4 := netip.MustParseAddr("100.65.255.230")
+	nx := msg("7xq2mz9kw4trb.com.", dns.TypeA, dns.RcodeNameError)
+	clients := func(bs []api.AnalyticsBatch) map[string]int64 {
+		m := map[string]int64{}
+		for _, b := range bs {
+			for _, it := range b.Tops[api.AnalyticsNXDomainClients] {
+				m[it.Name] = it.Count
+			}
+		}
+		return m
+	}
+
+	a.Configure(1, 1000, false)
+	a.Observe(d1, v4, nx)
+	if g := clients(a.Take()); len(g) != 0 {
+		t.Fatalf("tracked while off: %v", g)
+	}
+
+	a.Configure(1, 1000, true)
+	for range 3 {
+		a.Observe(d1, v4, nx)
+	}
+	a.Observe(d1, netip.MustParseAddr("2001:db8:1:2::10"), nx)
+	a.Observe(d1, netip.MustParseAddr("2001:db8:1:2:aaaa::1"), nx)      // same /64
+	a.Observe(d1, v4, msg("example.com.", dns.TypeA, dns.RcodeSuccess)) // only NXDOMAIN counts
+	a.Observe(d1, netip.Addr{}, nx)                                     // no address
+	b := a.Take()
+	if g := clients(b); len(g) != 2 || g["100.65.255.230"] != 3 || g["2001:db8:1:2::/64"] != 2 {
+		t.Fatalf("clients %v", g)
+	}
+	epoch := b[0].Epoch
+
+	// At most AnalyticsClientTopK clients are kept, however many there are.
+	for i := range 3 * api.AnalyticsClientTopK {
+		a.Observe(d1, netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), nx)
+	}
+	a.Take()
+	if n := a.cur.tops[api.AnalyticsNXDomainClients].Len(); n != api.AnalyticsClientTopK {
+		t.Fatalf("client sketch holds %d", n)
+	}
+
+	// Off again: a new epoch without the client sketch.
+	a.Configure(1, 1000, false)
+	a.Observe(d1, v4, nx)
+	b = a.Take()
+	if g := clients(b); len(g) != 0 || b[0].Epoch == epoch {
+		t.Fatalf("after off: %v, epoch %s", g, b[0].Epoch)
 	}
 }

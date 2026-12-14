@@ -874,7 +874,8 @@ export interface BlockedReport {
 }
 
 // ─── §19 Analytics (analytics.go) ──────────────────────────────────────────
-export type AnalyticsKind = 'queried' | 'queried_grouped' | 'nxdomain' | 'servfail'
+/** nxdomain_clients: client addresses (IPv6 per /64) by NXDOMAIN answers; only while analytics_client_tracking is on. */
+export type AnalyticsKind = 'queried' | 'queried_grouped' | 'nxdomain' | 'servfail' | 'nxdomain_clients'
 
 /** Group keys of group=pattern, in the order the panel checks them. */
 export type AnalyticsPattern = 'reverse' | 'service' | 'local' | 'random' | 'other'
@@ -1013,6 +1014,8 @@ export interface Settings {
   agent_heartbeat_interval_s: number
   public_url: string
   blocklist_download_segments: number // 1..16 parallel byte ranges per large download; 1 = single stream
+  /** Count NXDOMAIN answers per client on the nodes; turning it off deletes the stored client rows. */
+  analytics_client_tracking: boolean
 }
 
 export interface Overview {
