@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/billyriantono/dnsjos/internal/panel/alerts"
 	"github.com/billyriantono/dnsjos/internal/panel/analytics"
 	"github.com/billyriantono/dnsjos/internal/panel/app"
 	"github.com/billyriantono/dnsjos/internal/panel/audit"
@@ -121,6 +122,7 @@ func Handler(d *app.Deps) http.Handler {
 	blocklist.Register(r, d)
 	reports.Register(r, d)
 	analytics.Register(r, d)
+	alerts.Register(r, d)
 	upgrades.Register(r, d, nodes.DesiredConfigVersion)
 	name := cmp.Or(d.Cfg.BrandName, "DnsJos")
 	registerBranding(r, brand{name, d.Cfg.BrandTagline, d.Cfg.BrandDir})
