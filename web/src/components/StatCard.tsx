@@ -14,11 +14,13 @@ export interface StatCardProps {
   /** Relative change, e.g. 0.12 = +12%. Colour follows `trendGood`. */
   trend?: number
   trendGood?: 'up' | 'down'
+  /** Shown in place of the percentage, e.g. "+1.2 pt" for a change of a ratio. */
+  trendText?: string
   loading?: boolean
   className?: string
 }
 
-export function StatCard({ title, value, icon: Icon, hint, trend, trendGood = 'up', loading, className }: StatCardProps) {
+export function StatCard({ title, value, icon: Icon, hint, trend, trendGood = 'up', trendText, loading, className }: StatCardProps) {
   const up = (trend ?? 0) >= 0
   const good = up === (trendGood === 'up')
   return (
@@ -42,9 +44,9 @@ export function StatCard({ title, value, icon: Icon, hint, trend, trendGood = 'u
         {(hint || trend !== undefined) && (
           <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
             {trend !== undefined && Number.isFinite(trend) && (
-              <span className={cn('inline-flex items-center gap-0.5 font-medium', good ? 'text-success' : 'text-destructive')}>
+              <span className={cn('inline-flex shrink-0 items-center gap-0.5 font-medium whitespace-nowrap', good ? 'text-success' : 'text-destructive')}>
                 {up ? <LuTrendingUp className="size-3.5" /> : <LuTrendingDown className="size-3.5" />}
-                {Math.abs(trend * 100).toFixed(1)}%
+                {trendText ?? `${Math.abs(trend * 100).toFixed(1)}%`}
               </span>
             )}
             {hint && <span className="truncate">{hint}</span>}

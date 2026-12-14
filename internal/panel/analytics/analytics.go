@@ -31,6 +31,7 @@ func Register(r *app.Router, d *app.Deps) {
 	r.Agent("POST /agent/v1/analytics", s.ingest)
 	r.Viewer("GET /api/v1/analytics", s.report)
 	r.Viewer("GET /api/v1/analytics.csv", s.csv)
+	r.Viewer("GET /api/v1/analytics/name", s.name)
 	d.Jobs.Every("analytics-maintenance", time.Hour, func(ctx context.Context) error {
 		if err := s.trim(ctx); err != nil {
 			return err

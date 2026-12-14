@@ -142,26 +142,111 @@ func (b AnalyticsBatch) Validate() error {
 // AnalyticsQuery documents GET /api/v1/analytics and /analytics.csv parameters:
 // from/to are dates YYYY-MM-DD (default: the last 7 days), node_id optional (all nodes),
 // kind ∈ AnalyticsKinds (default queried), limit 1..1000 (default 100).
+// group (nxdomain and servfail only) folds the names into AnalyticsReport.Groups:
+// "domain" by registered domain, "pattern" (nxdomain only) by AnalyticsPatterns.
+// group_key (with group) narrows Top to the names of that one group.
 const (
 	AnalyticsDefaultDays  = 7
 	AnalyticsDefaultLimit = 100
 	AnalyticsMaxLimit     = 1000 // ended days are trimmed to the top 1000 per kind
+
+	AnalyticsGroupDomain  = "domain"
+	AnalyticsGroupPattern = "pattern"
 )
+
+// AnalyticsPatterns are the group keys of group=pattern, in the order the panel checks them.
+var AnalyticsPatterns = []string{
+	"reverse", // in-addr.arpa / ip6.arpa
+	"service", // a label starting with "_" (SRV, SVCB, DNS-SD lookups)
+	"local",   // single label, a TLD the public suffix list does not know, or home.arpa
+	"random",  // the registered label looks machine-made (DGA-like)
+	"other",
+}
 
 // AnalyticsReport is GET /api/v1/analytics.
 type AnalyticsReport struct {
-	From    string              `json:"from"` // YYYY-MM-DD
-	To      string              `json:"to"`
-	Total   int64               `json:"total"`
-	ByQType map[string]int64    `json:"by_qtype"`
-	ByRcode map[string]int64    `json:"by_rcode"`
-	ByDay   []AnalyticsDay      `json:"by_day"` // every day of the range, zeros included
-	Top     []AnalyticsTopEntry `json:"top"`
+	From    string           `json:"from"` // YYYY-MM-DD
+	To      string           `json:"to"`
+	Total   int64            `json:"total"`
+	ByQType map[string]int64 `json:"by_qtype"`
+	ByRcode map[string]int64 `json:"by_rcode"`
+	ByDay   []AnalyticsDay   `json:"by_day"`  // every day of the range, zeros included
+	ByNode  []AnalyticsNode  `json:"by_node"` // nodes with data in the range, largest first
+	// Blocked counts the blocked answers of the range (per-name logs, as on Reports).
+	Blocked int64 `json:"blocked"`
+	// CacheHits/CacheMisses come from the node counters, which are kept for
+	// metrics_retention_days only: both 0 for older ranges.
+	CacheHits   int64               `json:"cache_hits"`
+	CacheMisses int64               `json:"cache_misses"`
+	Events      []AnalyticsEvent    `json:"events"` // changes that can move the numbers, oldest first
+	Top         []AnalyticsTopEntry `json:"top"`
+	// With group: the groups, largest first (at most limit), how many there are, and the
+	// sum of every stored name of the kind ("itemised"; the rest of the rcode total is
+	// names past each node's daily top list).
+	Groups      []AnalyticsGroup `json:"groups,omitempty"`
+	GroupsTotal int              `json:"groups_total,omitempty"`
+	Itemised    int64            `json:"itemised,omitempty"`
 }
 
 type AnalyticsDay struct {
+	Day     string           `json:"day"`
+	Total   int64            `json:"total"`
+	ByRcode map[string]int64 `json:"by_rcode"`
+	Blocked int64            `json:"blocked"`
+}
+
+// AnalyticsNode is one node's share of the range; ByDay lines up with AnalyticsReport.ByDay
+// and Days counts the days the node reported anything.
+type AnalyticsNode struct {
+	NodeID  string           `json:"node_id"`
+	Name    string           `json:"name"`
+	Total   int64            `json:"total"`
+	ByRcode map[string]int64 `json:"by_rcode"`
+	ByDay   []int64          `json:"by_day"`
+	Days    int              `json:"days"`
+}
+
+// AnalyticsEvent is an audited change shown on the analytics charts.
+type AnalyticsEvent struct {
+	At     time.Time `json:"at"`
+	Action string    `json:"action"`
+	Label  string    `json:"label"`
+	NodeID string    `json:"node_id,omitempty"` // set when the change concerns one node
+}
+
+// AnalyticsGroup is one registered domain or pattern: Names distinct names, their summed
+// Count, Share of the rcode total, and up to three of its most frequent names.
+type AnalyticsGroup struct {
+	Key         string   `json:"key"`
+	Names       int      `json:"names"`
+	Count       int64    `json:"count"`
+	Share       float64  `json:"share"`
+	Examples    []string `json:"examples"`
+	Approximate bool     `json:"approximate"`
+}
+
+// AnalyticsNameReport is GET /api/v1/analytics/name?name=&kind=&from=&to=&node_id=:
+// one name's daily counts and its split over the nodes.
+type AnalyticsNameReport struct {
+	Name        string              `json:"name"`
+	Kind        string              `json:"kind"`
+	From        string              `json:"from"`
+	To          string              `json:"to"`
+	Total       int64               `json:"total"`
+	ByDay       []AnalyticsNameDay  `json:"by_day"` // every day of the range
+	ByNode      []AnalyticsNameNode `json:"by_node"`
+	Approximate bool                `json:"approximate"`
+}
+
+type AnalyticsNameDay struct {
 	Day   string `json:"day"`
-	Total int64  `json:"total"`
+	Count int64  `json:"count"`
+}
+
+type AnalyticsNameNode struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	Count  int64  `json:"count"`
 }
 
 // AnalyticsTopEntry: Share = Count / Total for queried kinds, / by_rcode[NXDOMAIN|SERVFAIL]

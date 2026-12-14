@@ -876,18 +876,28 @@ export interface BlockedReport {
 // ─── §19 Analytics (analytics.go) ──────────────────────────────────────────
 export type AnalyticsKind = 'queried' | 'queried_grouped' | 'nxdomain' | 'servfail'
 
-/** from/to are dates YYYY-MM-DD (default: last 7 days); kind defaults to queried; limit 1..1000 (default 100). */
+/** Group keys of group=pattern, in the order the panel checks them. */
+export type AnalyticsPattern = 'reverse' | 'service' | 'local' | 'random' | 'other'
+
+/**
+ * from/to are dates YYYY-MM-DD (default: last 7 days); kind defaults to queried; limit 1..1000 (default 100).
+ * group (nxdomain/servfail; pattern: nxdomain only) fills groups; group_key narrows top to one group.
+ */
 export interface AnalyticsQuery {
   from?: string
   to?: string
   node_id?: string
   kind?: AnalyticsKind
   limit?: number
+  group?: 'domain' | 'pattern'
+  group_key?: string
 }
 
 export interface AnalyticsDay {
   day: string // YYYY-MM-DD
   total: number
+  by_rcode: Record<string, number>
+  blocked: number
 }
 
 /** share is 0..1 of total (queried kinds) or of by_rcode NXDOMAIN/SERVFAIL; approximate = sampled or Space-Saving error. */
@@ -899,6 +909,33 @@ export interface AnalyticsTopEntry {
   approximate: boolean
 }
 
+/** A node's part of the range; by_day lines up with the report's by_day, days = days it reported. */
+export interface AnalyticsNode {
+  node_id: string
+  name: string
+  total: number
+  by_rcode: Record<string, number>
+  by_day: number[]
+  days: number
+}
+
+/** An audited change that can move the numbers; node_id when it concerns one node. */
+export interface AnalyticsEvent {
+  at: string
+  action: string
+  label: string
+  node_id?: string
+}
+
+export interface AnalyticsGroup {
+  key: string
+  names: number
+  count: number
+  share: number
+  examples: string[]
+  approximate: boolean
+}
+
 export interface AnalyticsReport {
   from: string
   to: string
@@ -906,7 +943,29 @@ export interface AnalyticsReport {
   by_qtype: Record<string, number>
   by_rcode: Record<string, number>
   by_day: AnalyticsDay[]
+  by_node: AnalyticsNode[]
+  blocked: number
+  /** From node counters, kept for metrics_retention_days only: both 0 for older ranges. */
+  cache_hits: number
+  cache_misses: number
+  events: AnalyticsEvent[]
   top: AnalyticsTopEntry[]
+  /** With group: the largest groups, how many there are, and the sum of every stored name of the kind. */
+  groups?: AnalyticsGroup[]
+  groups_total?: number
+  itemised?: number
+}
+
+/** GET /analytics/name: one name's daily counts and node split. */
+export interface AnalyticsNameReport {
+  name: string
+  kind: AnalyticsKind
+  from: string
+  to: string
+  total: number
+  by_day: { day: string; count: number }[]
+  by_node: { node_id: string; name: string; count: number }[]
+  approximate: boolean
 }
 
 export interface Offender {

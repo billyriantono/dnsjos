@@ -305,9 +305,11 @@ func Render(spec api.ConfigSpec, rt api.NodeRuntime) (map[string][]byte, error) 
 		if blocked, _ := addrPort(rt.DnstapAddr); ap == blocked {
 			return nil, fmt.Errorf("analytics.stream_addr: %s is the blocked-query dnstap stream", ap)
 		}
-		rule := "AllRule()"
+		// The agent's health probe asks ". NS" every heartbeat (collect.Probe): not client
+		// traffic. Clients do not send root priming queries to a forwarder, so all go.
+		rule := `NotRule(AndRule{QNameRule("."), QTypeRule(DNSQType.NS)})`
 		if an.SampleRate > 1 {
-			rule = fmt.Sprintf("ProbaRule(1 / %d)", an.SampleRate)
+			rule = fmt.Sprintf("AndRule{ProbaRule(1 / %d), %s}", an.SampleRate, rule)
 		}
 		w("\n-- Analytics: every answer (forwarded, cache hit, self-answered) to the agent.\nlocal analytics = newFrameStreamTcpLogger(%s)\n", luaString(ap))
 		// Distinct names: dnsdist exports rule hits by name, duplicates break /metrics.
