@@ -224,7 +224,7 @@ function RpzDialog({ upstream, onClose }: { upstream: RPZUpstream | null; onClos
           <Field id="rpz-name" label="Name">
             <Input id="rpz-name" value={name} onChange={(e) => setName(e.target.value)} required />
           </Field>
-          <Field id="rpz-host" label="Upstream" hint="host or host:port of the RPZ master (default port 53).">
+          <Field id="rpz-host" label="Masters" hint="host or host:port (default port 53). List backup masters of the same zone comma-separated: the newest serial wins, earlier entries are preferred.">
             <Input id="rpz-host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="10.0.0.1:53" required />
           </Field>
           <Field id="rpz-zone" label="Zone" hint="The RPZ zone name; a trailing dot is added automatically.">

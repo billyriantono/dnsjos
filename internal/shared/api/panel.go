@@ -293,7 +293,7 @@ type BlocklistSourcePatch struct {
 type RPZUpstream struct {
 	ID           string     `json:"id"`
 	Name         string     `json:"name"`
-	Upstream     string     `json:"upstream"`
+	Upstream     string     `json:"upstream"` // host[:port], or several masters comma-separated, in preference order
 	Zone         string     `json:"zone"`
 	HasTSIG      bool       `json:"has_tsig"`
 	IntervalS    int        `json:"interval_s"`
