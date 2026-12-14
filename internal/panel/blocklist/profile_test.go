@@ -111,12 +111,13 @@ func blockedIn(t *testing.T, s *Service, b api.BlocklistBuild, name string) bool
 func TestDirtySourceForcesRecentScopeBuild(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	profile := newProfile(t, pool, "dirty-profile")
-	sourceID := addSource(t, pool, "dirty", "rpz_domains", "old.example", profile)
+	sourceID := addSource(t, pool, "dirty", "rpz_domains", "", profile)
+	seedZoneFile(t, s, sourceID, "old.example\n")
 	before := buildScope(t, s, profile)
 
 	// The normal interval would skip this recent build; a successful source sync marks
 	// the owning scope dirty and must make tick rebuild it immediately.
-	exec(t, pool, `UPDATE blocklist_sources SET content = 'new.example' || chr(10) WHERE id = $1`, sourceID)
+	seedZoneFile(t, s, sourceID, "new.example\nnew2.example\n")
 	s.markDirty(context.Background(), sourceID)
 	if err := s.tick(context.Background()); err != nil {
 		t.Fatal(err)

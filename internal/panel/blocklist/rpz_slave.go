@@ -1,15 +1,18 @@
 package blocklist
 
 // RPZ slave (SPEC §7.7): the panel pulls the blocklist zone from an RPZ master over
-// AXFR/IXFR and writes the transferred domain list into the linked source's content, so
-// the build afterwards treats it exactly like a manual source. Only the panel needs the
-// upstream's allow-IP/TSIG; nodes keep downloading the CDB from the panel.
+// AXFR/IXFR and writes the transferred domain list to the linked source's file
+// (sourcePath), so the build reads it exactly like a downloaded URL source. Only the panel
+// needs the upstream's allow-IP/TSIG; nodes keep downloading the CDB from the panel.
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -92,8 +95,8 @@ func (s *Service) rpzSyncAll(ctx context.Context) error {
 }
 
 // rpzSyncUpstream serves both the interval job and a manual sync. It queries the
-// upstream's SOA, transfers the zone when the upstream is newer, atomically rewrites the
-// source's content and bumps the serial. force skips the interval check.
+// upstream's SOA, transfers the zone when the upstream is newer, atomically replaces the
+// source's file and bumps the serial. force skips the interval check.
 func (s *Service) rpzSyncUpstream(ctx context.Context, up rpzUpstream, force bool) error {
 	if !force {
 		last, err := lastRPZSync(ctx, s.d.Pool, up.ID)
@@ -110,9 +113,12 @@ func (s *Service) rpzSyncUpstream(ctx context.Context, up rpzUpstream, force boo
 		s.recordRPZError(ctx, up.ID, err)
 		return err
 	}
-	if serial == up.Serial && serial != 0 {
-		// Upstream not newer: check the SOA only, never transfer, and stamp the sync
-		// time so the interval gate holds until the next check is due.
+	path := s.sourcePath(up.SourceID)
+	_, statErr := os.Stat(path)
+	if serial == up.Serial && serial != 0 && statErr == nil {
+		// Upstream not newer and its file still here: check the SOA only, never transfer,
+		// and stamp the sync time so the interval gate holds until the next check is due.
+		// A lost file (new data dir) falls through and re-transfers at the same serial.
 		_, err := s.d.Pool.Exec(ctx, `UPDATE rpz_upstreams SET last_sync_at = now(), last_error = '' WHERE id = $1`, up.ID)
 		return err
 	}
@@ -130,13 +136,17 @@ func (s *Service) rpzSyncUpstream(ctx context.Context, up rpzUpstream, force boo
 		s.recordRPZError(ctx, up.ID, err)
 		return err
 	}
-	content := strings.Join(domains, "\n")
-	if len(domains) > 0 {
-		content += "\n"
+	tmp, err := writeDomainsTemp(path, domains)
+	if err != nil {
+		s.recordRPZError(ctx, up.ID, err)
+		return err
 	}
-	// Content and serial move together (an IXFR applies onto the content at that serial),
-	// and only if no other sync wrote since this one read up.Serial: a concurrent manual
-	// and scheduled sync both transfer, but only the first to commit is kept.
+	defer os.Remove(tmp) // no-op after the rename
+	// File and serial move together (an IXFR applies onto the file at that serial), and
+	// only if no other sync wrote since this one read up.Serial: a concurrent manual and
+	// scheduled sync both transfer, but only the first to commit is kept. The rename runs
+	// under the row lock, before commit: a failed commit then leaves a newer file under the
+	// old serial, which the next IXFR re-applies harmlessly.
 	stale := false
 	err = pgx.BeginFunc(ctx, s.d.Pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE rpz_upstreams SET serial = $2, total_domains = $3,
@@ -149,9 +159,12 @@ func (s *Service) rpzSyncUpstream(ctx context.Context, up rpzUpstream, force boo
 			stale = true
 			return nil
 		}
-		_, err = tx.Exec(ctx, `UPDATE blocklist_sources SET content = $2, updated_at = now() WHERE id = $1`,
-			up.SourceID, content)
-		return err
+		// content = '' frees a zone an earlier build of this feature kept in the DB.
+		if _, err := tx.Exec(ctx, `UPDATE blocklist_sources SET content = '', updated_at = now() WHERE id = $1`,
+			up.SourceID); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
 	})
 	if err != nil {
 		s.recordRPZError(ctx, up.ID, err)
@@ -164,6 +177,29 @@ func (s *Service) rpzSyncUpstream(ctx context.Context, up rpzUpstream, force boo
 	_ = audit.Log(ctx, s.d.Pool, nil, "blocklist.rpz.sync", "rpz_upstream", up.ID,
 		map[string]any{"serial": serial, "domains": len(domains)}, "")
 	return nil
+}
+
+// writeDomainsTemp writes one domain per line to a fresh temp file beside path and
+// returns its name; the caller renames it into place.
+func writeDomainsTemp(path string, domains []string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".rpz-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	w := bufio.NewWriter(f)
+	for _, d := range domains {
+		w.WriteString(d)
+		w.WriteByte('\n')
+	}
+	err = errors.Join(w.Flush(), f.Sync(), f.Close())
+	if err != nil {
+		os.Remove(f.Name())
+		return "", fmt.Errorf("write zone file: %w", err)
+	}
+	return f.Name(), nil
 }
 
 func lastRPZSync(ctx context.Context, q db.Querier, id string) (*time.Time, error) {
@@ -254,7 +290,7 @@ func (s *Service) axfrDomains(ctx context.Context, up rpzUpstream, zone string, 
 }
 
 // ixfrDomains applies the IXFR answer on top of the last-known full domain set taken
-// from the linked source's content. It returns ok=false when there is no usable base
+// from the linked source's file. It returns ok=false when there is no usable base
 // set or the answer is a bare SOA (nothing to apply); the caller then falls back to AXFR.
 //
 // RFC 1995 answer layouts, as miekg/dns Transfer.In passes them through (first SOA
@@ -267,16 +303,9 @@ func (s *Service) axfrDomains(ctx context.Context, up rpzUpstream, zone string, 
 // the start of a difference sequence. Inside the deltas every SOA toggles between
 // deleting and adding, so multi-step answers are applied in order.
 func (s *Service) ixfrDomains(ctx context.Context, up rpzUpstream, zone string) ([]string, bool, error) {
-	var content string
-	if err := s.d.Pool.QueryRow(ctx,
-		"SELECT content FROM blocklist_sources WHERE id = $1", up.SourceID).Scan(&content); err != nil {
-		return nil, false, fmt.Errorf("load source content: %w", err)
-	}
-	base := make(map[string]struct{})
-	for line := range strings.Lines(content) {
-		if name, ok := normalizeDomain(stripLine(line)); ok {
-			base[name] = struct{}{}
-		}
+	base, err := readDomainSet(s.sourcePath(up.SourceID))
+	if err != nil {
+		return nil, false, err
 	}
 	if len(base) == 0 {
 		return nil, false, nil // nothing to apply a delta onto: use AXFR
@@ -369,6 +398,25 @@ func (s *Service) ixfrDomains(ctx context.Context, up rpzUpstream, zone string) 
 	}
 	sort.Strings(out)
 	return out, true, nil
+}
+
+// readDomainSet loads a source file as a set; a missing file is an empty set.
+func readDomainSet(path string) (map[string]struct{}, error) {
+	set := make(map[string]struct{})
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return set, nil
+	} else if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if name, ok := normalizeDomain(stripLine(sc.Text())); ok {
+			set[name] = struct{}{}
+		}
+	}
+	return set, sc.Err()
 }
 
 // ownerNames returns the normalized blocked-domain name of a single delta record,

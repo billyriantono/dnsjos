@@ -218,6 +218,8 @@ func (s *Service) patchRPZUpstream(w http.ResponseWriter, r *http.Request) {
 	}
 	var out api.RPZUpstream
 	err := pgx.BeginFunc(r.Context(), s.d.Pool, func(tx pgx.Tx) error {
+		// Only a changed upstream/zone/key resets the serial (full transfer on the next sync):
+		// the dialog resends unchanged fields on every save.
 		if err := tx.QueryRow(r.Context(), `UPDATE rpz_upstreams SET
 			name = coalesce($2, name),
 			upstream = coalesce($3, upstream),
@@ -225,7 +227,8 @@ func (s *Service) patchRPZUpstream(w http.ResponseWriter, r *http.Request) {
 			tsig_key = coalesce($5, tsig_key),
 			tsig_secret = coalesce($6, tsig_secret),
 			interval_s = coalesce($7, interval_s),
-			serial = CASE WHEN $3::text IS NOT NULL OR $4::text IS NOT NULL OR $5::text IS NOT NULL THEN 0 ELSE serial END,
+			serial = CASE WHEN coalesce($3, upstream) IS DISTINCT FROM upstream OR coalesce($4, zone) IS DISTINCT FROM zone
+				OR coalesce($5, tsig_key) IS DISTINCT FROM tsig_key THEN 0 ELSE serial END,
 			updated_at = now()
 			WHERE id = $1 RETURNING id`, id, req.Name, req.Upstream, req.Zone,
 			req.TSIGKey, req.TSIGSecret, req.IntervalS).Scan(&out.ID); err != nil {
@@ -246,11 +249,12 @@ func (s *Service) patchRPZUpstream(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		// An upstream change forces a full transfer on the next sync.
 		if err := syncUpstreamName(tx, r, out.ID); err != nil {
 			return err
 		}
-		if err := audit.Record(r, tx, "blocklist.rpz.update", "rpz_upstream", id, req); err != nil {
+		logged := req
+		logged.TSIGSecret = nil // write-only: never into the audit table
+		if err := audit.Record(r, tx, "blocklist.rpz.update", "rpz_upstream", id, logged); err != nil {
 			return err
 		}
 		// Read the row back inside the transaction (see createRPZUpstream): a post-commit

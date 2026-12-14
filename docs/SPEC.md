@@ -871,13 +871,18 @@ from the panel and never talk to the master.
 * The **`rpz-sync` job** (every minute) visits each upstream whose source is still enabled
   and whose interval has elapsed. It queries the zone SOA; when the serial equals the last
   transfer it does nothing, otherwise it does a full **AXFR** (no local serial yet) or an
-  **IXFR** from the stored serial and atomically rewrites `blocklist_sources.content`
-  (`serial`, `total_domains`, `last_sync_at` updated; a failure is recorded in
-  `last_error` without stopping the other upstreams). A transfer is capped at 10 M records.
+  **IXFR** from the stored serial (applied onto the last-known set) and atomically replaces
+  the source's file `<data_dir>/blocklist/sources/<source_id>.txt`, the same place a URL
+  source is downloaded to (`serial`, `total_domains`, `last_sync_at` updated; a failure is
+  recorded in `last_error` without stopping the other upstreams, and stamps `last_sync_at`
+  so a dead master is retried on its interval, not every minute). A missing file
+  re-transfers even at an unchanged serial. A transfer is capped at 30 M domains. Only a
+  changed `upstream`, `zone` or `tsig_key` resets the serial (full transfer next sync).
 * Blocked domains are the owners of every **CNAME/A/AAAA** record inside the zone, minus the
   apex, normalized by the same rules as §7.2 (so `sub.blocked.example` in the zone becomes
-  the domain `sub.blocked.example`). Once written to the source's content, a build treats
-  the source exactly like a manual list.
+  the domain `sub.blocked.example`). `rpz-passthru.` CNAMEs and `rpz-ip`/`rpz-nsdname`/
+  `rpz-nsip`/`rpz-client-ip` triggers are skipped. Once written to the source's file, a
+  build reads it like a downloaded URL source (size+mtime fingerprint).
 * A manual `POST …/sync` returns the refreshed `api.RPZUpstream`, or 502 `upstream_error`
   with the transfer failure (also stored in `last_error`).
 
@@ -1040,7 +1045,7 @@ Every body/response type below lives in `internal/shared/api` and is mirrored 1:
 | `POST /api/v1/profiles/{id}/versions/{v}/publish` | → `ConfigVersion`; `?staged=true` = one node at a time (§6.5): 422 `invalid_rollout`, 409 `upgrade_running`/`nodes_not_ready`, `Location` of the run. A plain publish clears the profile's pins; 409 `upgrade_running` while a config run of that profile is active |
 | `GET /api/v1/profiles/{id}/versions/{a}/diff/{b}` | `ConfigVersionDiff{a,b,changes}` — both versions plus `SpecChange{path,op,old,new}` entries turning a into b |
 | `POST /api/v1/profiles/{id}/preview` | `PreviewRequest{spec}` (validated, not saved) → `RenderedConfig` |
-| `GET/POST /api/v1/blocklist/sources` · `GET /api/v1/blocklist/sources/{id}` · `PATCH/DELETE /blocklist/sources/{id}` | The source list intentionally returns `content: ""` (content can be hundreds of MB for an RPZ source); the detail GET returns the full `BlocklistSource` for the edit form. `BlocklistSourceCreate{...,profile_id?}` → 201 `BlocklistSource` · `BlocklistSourcePatch{...,profile_id?}` → `BlocklistSource` · 204. `?profile_id=` (empty = global) filters by scope; `profile_id` on a source/build is `""` for the global scope plus the owning `profile_name` |
+| `GET/POST /api/v1/blocklist/sources` · `GET /api/v1/blocklist/sources/{id}` · `PATCH/DELETE /blocklist/sources/{id}` | The source list intentionally returns `content: ""` (manual content can be large); the detail GET returns the full `BlocklistSource` for the edit form. `BlocklistSourceCreate{...,profile_id?}` → 201 `BlocklistSource` · `BlocklistSourcePatch{...,profile_id?}` → `BlocklistSource` · 204. `?profile_id=` (empty = global) filters by scope; `profile_id` on a source/build is `""` for the global scope plus the owning `profile_name` |
 | `GET /api/v1/blocklist/builds` · `POST /blocklist/builds` · `GET /blocklist/current` | `List[BlocklistBuild]` (newest first) · build now → 202 `BlocklistBuild` · current `BlocklistBuild` or `null`. `?profile_id=` (empty = global) scopes the list, the trigger and the lookup; omitted = every scope (POST builds the global scope) |
 | `GET /api/v1/blocklist/profiles` | `List[BlocklistProfile{id,name,description,source_count,own_build,effective_build,uses_global}]` — every config profile with its blocklist scope; `uses_global` when it has no build of its own and is served the global one |
 | `GET /api/v1/blocklist/lookup?name=` | `BlocklistLookup{name,blocked,match,allowed,allow_entry}` (checks current CDB incl. suffix walk; `allowed`/`allow_entry` = the most specific active allowlist entry covering the name or IP, else `false`/`null`) |

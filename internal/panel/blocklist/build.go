@@ -108,7 +108,8 @@ func isURLKind(k string) bool {
 }
 
 // isRPZDomainsKind is the kind the RPZ slave fills from AXFR/IXFR transfers. It is NOT a
-// URL source: its content is the transferred domain list, written by the sync job.
+// URL source (nothing to fetch), but like one its domains live in sourcePath, written by
+// the sync job.
 func isRPZDomainsKind(k string) bool { return k == api.SourceRPZDomains }
 
 // isWhitelistKind reports whether a source contributes whitelist domains. Both the
@@ -397,11 +398,11 @@ func (s *Service) build(ctx context.Context, profileID string, force bool) (res 
 					wl[n] = struct{}{}
 				}
 			}
-		case isURLKind(src.Kind):
+		case isURLKind(src.Kind) || isRPZDomainsKind(src.Kind):
 			trustPositif = trustPositif || src.Kind == "trustpositif_domains"
 			path := s.sourcePath(src.ID)
 			if _, err := os.Stat(path); err != nil {
-				continue // never downloaded successfully; its last_status says why
+				continue // never downloaded/transferred successfully; last_status/last_error say why
 			}
 			inputs = append(inputs, input{src.ID, src.Kind, func() (io.ReadCloser, error) { return os.Open(path) }})
 		default:
@@ -656,7 +657,7 @@ func (s *Service) fingerprint(srcs []source, allowVersion string) string {
 	fmt.Fprintf(h, "v%s floor=%d allow=%s\n", builderVersion, minDomains, allowVersion)
 	for _, src := range srcs {
 		fmt.Fprintf(h, "%s %s ", src.ID, src.Kind)
-		if isURLKind(src.Kind) {
+		if isURLKind(src.Kind) || isRPZDomainsKind(src.Kind) {
 			if st, err := os.Stat(s.sourcePath(src.ID)); err == nil {
 				fmt.Fprintf(h, "%d %d", st.Size(), st.ModTime().UnixNano())
 			}

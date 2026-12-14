@@ -2,13 +2,15 @@ package blocklist
 
 // Tests for the RPZ slave (SPEC §7.7). A fake RPZ master runs on a random localhost TCP
 // port with miekg/dns; the panel pulls SOA then AXFR/IXFR and writes the transferred
-// domains into the paired source's content, which the normal build then turns into a CDB.
+// domains into the paired source's file, which the normal build then turns into a CDB.
 
 import (
 	"context"
 	"encoding/base64"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -283,8 +285,30 @@ func loadUpstream(t *testing.T, s *Service, id string) rpzUpstream {
 	return up
 }
 
+// zoneFile is what the slave last wrote for a source ("" before any transfer).
+func zoneFile(t *testing.T, s *Service, srcID string) string {
+	t.Helper()
+	b, err := os.ReadFile(s.sourcePath(srcID))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// seedZoneFile stands in for an earlier successful transfer.
+func seedZoneFile(t *testing.T, s *Service, srcID, content string) {
+	t.Helper()
+	path := s.sourcePath(srcID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A first sync (serial 0) does a full AXFR and writes the transferred domains into the
-// source content; a build then blocks exactly those domains.
+// source file; a build then blocks exactly those domains.
 func TestRPZSlaveFullTransferFillsSource(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	master := startFakeRPZ(t)
@@ -299,12 +323,11 @@ func TestRPZSlaveFullTransferFillsSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var content string
 	var serial uint32
 	var total int
 	if err := pool.QueryRow(context.Background(),
-		"SELECT s.content, u.serial, u.total_domains FROM blocklist_sources s JOIN rpz_upstreams u ON u.source_id = s.id WHERE s.id = $1",
-		srcID).Scan(&content, &serial, &total); err != nil {
+		"SELECT serial, total_domains FROM rpz_upstreams WHERE source_id = $1",
+		srcID).Scan(&serial, &total); err != nil {
 		t.Fatal(err)
 	}
 	if serial != 7 {
@@ -313,6 +336,7 @@ func TestRPZSlaveFullTransferFillsSource(t *testing.T) {
 	if total != 2 {
 		t.Fatalf("total_domains = %d, want 2", total)
 	}
+	content := zoneFile(t, s, srcID)
 	for _, d := range []string{"ads.example", "track.example"} {
 		if !strings.Contains(content, d) {
 			t.Fatalf("content missing %q:\n%s", d, content)
@@ -338,7 +362,7 @@ func TestRPZSlaveSkipsUnchangedSerial(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	master := startFakeRPZ(t)
 	master.set(5, "keep.example")
-	_, upID := insertUpstream(t, s, master, false)
+	srcID, upID := insertUpstream(t, s, master, false)
 
 	up := loadUpstream(t, s, upID)
 	if err := s.rpzSyncUpstream(context.Background(), up, true); err != nil {
@@ -358,15 +382,13 @@ func TestRPZSlaveSkipsUnchangedSerial(t *testing.T) {
 	if master.axfrHit != hits || master.ixfrSeen != nil {
 		t.Fatalf("unchanged serial transferred: axfr %d -> %d, ixfr %v", hits, master.axfrHit, master.ixfrSeen)
 	}
-	var content string
-	if err := pool.QueryRow(context.Background(), `SELECT u.last_sync_at::text, s.content FROM rpz_upstreams u
-		JOIN blocklist_sources s ON s.id = u.source_id WHERE u.id = $1`, upID).Scan(&lastSync2, &content); err != nil {
+	if err := pool.QueryRow(context.Background(), "SELECT last_sync_at::text FROM rpz_upstreams WHERE id = $1", upID).Scan(&lastSync2); err != nil {
 		t.Fatal(err)
 	}
 	if lastSync1 == nil || lastSync2 == nil || *lastSync2 <= *lastSync1 {
 		t.Fatalf("last_sync_at did not advance on an unchanged serial: %v -> %v", lastSync1, lastSync2)
 	}
-	if content != "keep.example\n" {
+	if content := zoneFile(t, s, srcID); content != "keep.example\n" {
 		t.Fatalf("content changed on an unchanged serial: %q", content)
 	}
 }
@@ -377,7 +399,7 @@ func TestRPZSlaveIncrementalUpdate(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	master := startFakeRPZ(t)
 	master.set(1, "old.example")
-	_, upID := insertUpstream(t, s, master, false)
+	srcID, upID := insertUpstream(t, s, master, false)
 
 	up := loadUpstream(t, s, upID)
 	if err := s.rpzSyncUpstream(context.Background(), up, true); err != nil {
@@ -394,17 +416,14 @@ func TestRPZSlaveIncrementalUpdate(t *testing.T) {
 	if master.ixfrSeen == nil || *master.ixfrSeen != 1 {
 		t.Fatalf("IXFR client serial = %v, want 1", master.ixfrSeen)
 	}
-	var content string
 	var serial uint32
-	if err := pool.QueryRow(context.Background(),
-		"SELECT s.content, u.serial FROM blocklist_sources s JOIN rpz_upstreams u ON u.source_id = s.id WHERE u.id = $1",
-		upID).Scan(&content, &serial); err != nil {
+	if err := pool.QueryRow(context.Background(), "SELECT serial FROM rpz_upstreams WHERE id = $1", upID).Scan(&serial); err != nil {
 		t.Fatal(err)
 	}
 	if serial != 2 {
 		t.Fatalf("serial = %d, want 2", serial)
 	}
-	if !strings.Contains(content, "new.example") || !strings.Contains(content, "old.example") {
+	if content := zoneFile(t, s, srcID); !strings.Contains(content, "new.example") || !strings.Contains(content, "old.example") {
 		t.Fatalf("content after update = %q", content)
 	}
 }
@@ -416,7 +435,7 @@ func TestRPZSlaveAppliesIXFRDelta(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	master := startFakeRPZ(t)
 	master.set(10, "keep.example", "gone.example", "flip.example")
-	_, upID := insertUpstream(t, s, master, false)
+	srcID, upID := insertUpstream(t, s, master, false)
 	if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
 		t.Fatal(err)
 	}
@@ -431,16 +450,33 @@ func TestRPZSlaveAppliesIXFRDelta(t *testing.T) {
 	if master.deltaHit != 1 || master.axfrHit != axfrs {
 		t.Fatalf("want one delta IXFR and no AXFR: delta=%d axfr %d -> %d", master.deltaHit, axfrs, master.axfrHit)
 	}
-	var content string
 	var serial uint32
 	var total int
-	if err := pool.QueryRow(context.Background(), `SELECT s.content, u.serial, u.total_domains
-		FROM blocklist_sources s JOIN rpz_upstreams u ON u.source_id = s.id WHERE u.id = $1`,
-		upID).Scan(&content, &serial, &total); err != nil {
+	if err := pool.QueryRow(context.Background(), "SELECT serial, total_domains FROM rpz_upstreams WHERE id = $1",
+		upID).Scan(&serial, &total); err != nil {
 		t.Fatal(err)
 	}
+	content := zoneFile(t, s, srcID)
 	if want := "flip.example\nkeep.example\nnew.example\n"; content != want || serial != 12 || total != 3 {
 		t.Fatalf("after delta: serial=%d total=%d content=%q, want serial=12 total=3 content=%q", serial, total, content, want)
+	}
+}
+
+// A lost zone file (new data dir) re-transfers even when the master's serial is unchanged.
+func TestRPZSlaveRetransfersLostFile(t *testing.T) {
+	s, _ := newProfileSvc(t)
+	master := startFakeRPZ(t)
+	master.set(5, "keep.example")
+	srcID, upID := insertUpstream(t, s, master, false)
+	if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(s.sourcePath(srcID))
+	if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
+		t.Fatal(err)
+	}
+	if content := zoneFile(t, s, srcID); content != "keep.example\n" {
+		t.Fatalf("lost file not re-transferred: %q", content)
 	}
 }
 
@@ -487,11 +523,7 @@ func TestRPZSlaveRefusesEmptyTransferOverKnownZone(t *testing.T) {
 	if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err == nil {
 		t.Fatal("empty transfer over a known zone succeeded")
 	}
-	var content string
-	if err := pool.QueryRow(context.Background(), "SELECT content FROM blocklist_sources WHERE id = $1", srcID).Scan(&content); err != nil {
-		t.Fatal(err)
-	}
-	if content != "keep.example\n" {
+	if content := zoneFile(t, s, srcID); content != "keep.example\n" {
 		t.Fatalf("empty transfer wiped content: %q", content)
 	}
 }
@@ -512,29 +544,12 @@ func TestRPZSlaveStaleSyncDoesNotOverwrite(t *testing.T) {
 	if err := s.rpzSyncUpstream(context.Background(), stale, true); err != nil {
 		t.Fatal(err)
 	}
-	var content string
 	var serial uint32
-	if err := pool.QueryRow(context.Background(), `SELECT s.content, u.serial FROM blocklist_sources s
-		JOIN rpz_upstreams u ON u.source_id = s.id WHERE s.id = $1`, srcID).Scan(&content, &serial); err != nil {
+	if err := pool.QueryRow(context.Background(), "SELECT serial FROM rpz_upstreams WHERE source_id = $1", srcID).Scan(&serial); err != nil {
 		t.Fatal(err)
 	}
-	if serial != 2 || content != "two.example\n" {
+	if content := zoneFile(t, s, srcID); serial != 2 || content != "two.example\n" {
 		t.Fatalf("stale sync overwrote: serial=%d content=%q, want 2 / two.example", serial, content)
-	}
-}
-
-// Editing an RPZ slave source through the generic source PATCH (the dialog always sends
-// content:"" for non-manual kinds) must not wipe the transferred zone.
-func TestPatchSourceKeepsRPZContent(t *testing.T) {
-	_, pool, call := newHandlerSvc(t)
-	srcID := addSource(t, pool, "komdigi", api.SourceRPZDomains, "zone.example\n", "")
-	call("PATCH", "/api/v1/blocklist/sources/"+srcID, `{"name":"renamed","content":"","url":""}`, 200, nil)
-	var name, content string
-	if err := pool.QueryRow(context.Background(), "SELECT name, content FROM blocklist_sources WHERE id = $1", srcID).Scan(&name, &content); err != nil {
-		t.Fatal(err)
-	}
-	if name != "renamed" || content != "zone.example\n" {
-		t.Fatalf("after source PATCH: name=%q content=%q", name, content)
 	}
 }
 
@@ -586,7 +601,8 @@ func TestOwnerNamesRPZPolicy(t *testing.T) {
 func TestRPZSlaveFailedTransferPreservesContent(t *testing.T) {
 	s, pool := newProfileSvc(t)
 	// Point the upstream at a dead port so the transfer fails.
-	srcID := addSource(t, pool, "preserve", api.SourceRPZDomains, "keep.example\n", "")
+	srcID := addSource(t, pool, "preserve", api.SourceRPZDomains, "", "")
+	seedZoneFile(t, s, srcID, "keep.example\n")
 	var upID string
 	if err := pool.QueryRow(context.Background(), `INSERT INTO rpz_upstreams
 		(name, upstream, zone, interval_s, source_id) VALUES ('preserve', '127.0.0.1:1', $1, 900, $2) RETURNING id::text`,
@@ -597,14 +613,11 @@ func TestRPZSlaveFailedTransferPreservesContent(t *testing.T) {
 	if err := s.rpzSyncUpstream(context.Background(), up, true); err == nil {
 		t.Fatal("sync against a dead master succeeded")
 	}
-	var content string
 	var serial uint32
-	if err := pool.QueryRow(context.Background(),
-		"SELECT s.content, u.serial FROM blocklist_sources s JOIN rpz_upstreams u ON u.source_id = s.id WHERE s.id = $1",
-		srcID).Scan(&content, &serial); err != nil {
+	if err := pool.QueryRow(context.Background(), "SELECT serial FROM rpz_upstreams WHERE source_id = $1", srcID).Scan(&serial); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(content, "keep.example") {
+	if content := zoneFile(t, s, srcID); !strings.Contains(content, "keep.example") {
 		t.Fatalf("failed sync wiped content = %q", content)
 	}
 	if serial != 0 {
@@ -620,12 +633,12 @@ func TestRPZSlaveTSIG(t *testing.T) {
 	master.set(3, "signed.example")
 
 	// Correct secret: the sync succeeds.
-	_, upID := insertUpstream(t, s, master, true)
+	srcID, upID := insertUpstream(t, s, master, true)
 	up := loadUpstream(t, s, upID)
 	if err := s.rpzSyncUpstream(context.Background(), up, true); err != nil {
 		t.Fatalf("TSIG sync failed: %v", err)
 	}
-	if !masterSignedOK(t, s) {
+	if !strings.Contains(zoneFile(t, s, srcID), "signed.example") {
 		t.Fatal("signed sync did not land")
 	}
 
@@ -635,15 +648,6 @@ func TestRPZSlaveTSIG(t *testing.T) {
 	if err := s.rpzSyncUpstream(context.Background(), bad, true); err == nil {
 		t.Fatal("sync with a wrong TSIG secret succeeded")
 	}
-}
-
-func masterSignedOK(t *testing.T, s *Service) bool {
-	t.Helper()
-	var n int
-	if err := s.d.Pool.QueryRow(context.Background(), "SELECT count(*) FROM blocklist_sources WHERE content LIKE '%signed.example%'").Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n > 0
 }
 
 // The CRUD HTTP handlers: create pairs a source + upstream, list reads them back, patch
@@ -711,7 +715,7 @@ func TestRPZUpstreamCreateValidation(t *testing.T) {
 // but a lone key or lone secret is a 400 (it would leave the upstream signing with no
 // secret and fail every transfer).
 func TestRPZUpstreamPatchTSIGPair(t *testing.T) {
-	_, _, call := newHandlerSvc(t)
+	_, pool, call := newHandlerSvc(t)
 	var created api.RPZUpstream
 	call("POST", "/api/v1/rpz/upstreams", `{"name":"k","upstream":"h:53","zone":"z."}`, 201, &created)
 
@@ -731,6 +735,15 @@ func TestRPZUpstreamPatchTSIGPair(t *testing.T) {
 	if !setTSIG.HasTSIG {
 		t.Fatalf("has_tsig = false after setting key+secret: %+v", setTSIG)
 	}
+	// The secret is write-only: it never reaches the audit log.
+	var leaked int
+	if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM audit_log WHERE details::text LIKE '%' || $1 || '%'",
+		tsigB64).Scan(&leaked); err != nil {
+		t.Fatal(err)
+	}
+	if leaked != 0 {
+		t.Fatalf("TSIG secret in %d audit rows", leaked)
+	}
 
 	// Clearing with tsig_key:"" drops it.
 	var cleared api.RPZUpstream
@@ -740,10 +753,26 @@ func TestRPZUpstreamPatchTSIGPair(t *testing.T) {
 	}
 }
 
+// Saving the dialog resends unchanged upstream/zone: that must not reset the serial (a full
+// zone transfer); an actual upstream change must.
+func TestRPZUpstreamPatchSerialReset(t *testing.T) {
+	_, pool, call := newHandlerSvc(t)
+	var created api.RPZUpstream
+	call("POST", "/api/v1/rpz/upstreams", `{"name":"k","upstream":"h:53","zone":"z."}`, 201, &created)
+	exec(t, pool, `UPDATE rpz_upstreams SET serial = 9 WHERE id = $1`, created.ID)
+	var p api.RPZUpstream
+	call("PATCH", "/api/v1/rpz/upstreams/"+created.ID, `{"upstream":"h:53","zone":"z","interval_s":120}`, 200, &p)
+	if p.Serial != 9 {
+		t.Fatalf("unchanged upstream reset serial to %d", p.Serial)
+	}
+	call("PATCH", "/api/v1/rpz/upstreams/"+created.ID, `{"upstream":"h2:53"}`, 200, &p)
+	if p.Serial != 0 {
+		t.Fatalf("new upstream kept serial %d", p.Serial)
+	}
+}
+
 // An RPZ master can feed several profiles at once: create with profile_ids writes the join
-// rows on the paired source, the listing reports the whole set, and a patch replaces it
-// while keeping the transferred zone (it does not depend on scope, and the serial is not
-// reset, so a cleared content would stay empty until the master bumps its serial).
+// rows on the paired source, the listing reports the whole set, and a patch replaces it.
 func TestRPZUpstreamProfileSetHTTP(t *testing.T) {
 	_, pool, call := newHandlerSvc(t)
 	a, b, c := newProfile(t, pool, "A"), newProfile(t, pool, "B"), newProfile(t, pool, "C")
@@ -762,21 +791,17 @@ func TestRPZUpstreamProfileSetHTTP(t *testing.T) {
 		t.Fatalf("paired source join rows = %d, want 2", rows)
 	}
 
-	// A patch moves the set to {B,C}: the transferred zone stays.
-	exec(t, pool, `UPDATE blocklist_sources SET content = 'zone.example' WHERE id = $1`, created.SourceID)
+	// A patch moves the set to {B,C}.
 	var patched api.RPZUpstream
 	call("PATCH", "/api/v1/rpz/upstreams/"+created.ID, `{"profile_ids":["`+b+`","`+c+`"]}`, 200, &patched)
 	if len(patched.ProfileIDs) != 2 || !contains(patched.ProfileIDs, b) || !contains(patched.ProfileIDs, c) || contains(patched.ProfileIDs, a) {
 		t.Fatalf("patched profile_ids = %v", patched.ProfileIDs)
 	}
-	var content, legacy string
+	var legacy string
 	if err := pool.QueryRow(context.Background(),
-		`SELECT content, coalesce(profile_id::text, '') FROM blocklist_sources WHERE id = $1`, created.SourceID).
-		Scan(&content, &legacy); err != nil {
+		`SELECT coalesce(profile_id::text, '') FROM blocklist_sources WHERE id = $1`, created.SourceID).
+		Scan(&legacy); err != nil {
 		t.Fatal(err)
-	}
-	if content != "zone.example" {
-		t.Fatalf("profile move changed the transferred content to %q", content)
 	}
 	if legacy != b {
 		t.Fatalf("legacy profile_id = %q, want the first profile %q", legacy, b)

@@ -149,6 +149,18 @@ back (the apply restarts dnsdist for a second or two). Follow it on the **Upgrad
 * **Abort** keeps the nodes not reached yet on the previous version. Publishing the same
   version again without the switch sends it to every node at once.
 * Switch it off for an urgent change that must reach every node within ~15 s.
+* **Several blockpage IPs** (`blockpage_ipv4`/`blockpage_ipv6` as a comma-separated list)
+  need every node on the profile to run an agent that supports them first: an older agent
+  cannot render `"a, b"`, fails the apply and rolls back. Upgrade the agents (**Upgrades**
+  page) before publishing a version with more than one address per field.
+
+## RPZ master refuses the transfer
+
+`last_error` with `REFUSED` (rcode 5) while the SOA query works means the master is
+reachable but its transfer ACL does not allow the panel. Fix it on the master: allow
+AXFR/IXFR of the zone from the panel's egress IP, or set a TSIG key there and on the
+upstream. Then **Sync** and check serial, domain count and `last_error`. A failed transfer
+keeps the previous zone file, so blocking stays on the last good list meanwhile.
 
 ## Emergency unblock (allowlist)
 
