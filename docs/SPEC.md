@@ -861,8 +861,9 @@ so the rest of the pipeline (§7.2 build → per-profile CDB → §7.4 serving) 
 Only the panel needs the master's allow-IP and TSIG key; nodes keep downloading the CDB
 from the panel and never talk to the master.
 
-* A **rpz upstream** (`rpz_upstreams`) is one master endpoint: `name`, `upstream`
-  (`host:port`), `zone` (FQDN), optional `tsig_key`/`tsig_secret` (base64, HMAC-SHA256),
+* A **rpz upstream** (`rpz_upstreams`) is one zone pulled from one or more masters: `name`,
+  `upstream` (`host[:port]`, default port 53; up to 8 masters of the same zone separated by
+  commas, in preference order), `zone` (FQDN), optional `tsig_key`/`tsig_secret` (base64, HMAC-SHA256),
   and an `interval_s` (60–86400, default 900). An upstream always owns exactly one
   blocklist source of `kind = rpz_domains`: creating an upstream creates the paired source
   in the same transaction, and its `profile_id` scopes which build sees it. Deleting the
@@ -872,14 +873,19 @@ from the panel and never talk to the master.
   write-only: `api.RPZUpstream` exposes only `has_tsig`. `tsig_key`/
   `tsig_secret` are set as a pair; sending `tsig_key: ""` clears TSIG.
 * The **`rpz-sync` job** (every minute) visits each upstream whose source is still enabled
-  and whose interval has elapsed. It queries the zone SOA; when the serial equals the last
-  transfer it does nothing, otherwise it does a full **AXFR** (no local serial yet) or an
-  **IXFR** from the stored serial (applied onto the last-known set) and atomically replaces
+  and whose interval has elapsed. It queries every master's zone SOA. It transfers from the
+  first master (list order) whose serial is newer than the local one (RFC 1982), falling
+  over to the next newer master when a transfer fails; if none is newer and one is level,
+  the zone is current and nothing is transferred; if every master that answers is behind,
+  the zone was reset and the sync follows it. The transfer is a full **AXFR** (no local
+  serial or file yet) or an **IXFR** from the stored serial, and atomically replaces
   the source's file `<data_dir>/blocklist/sources/<source_id>.txt`, the same place a URL
   source is downloaded to (`serial`, `total_domains`, `last_sync_at` updated; a failure is
   recorded in `last_error` without stopping the other upstreams, and stamps `last_sync_at`
   so a dead master is retried on its interval, not every minute). A missing file
-  re-transfers even at an unchanged serial. A transfer is capped at 30 M domains. Only a
+  re-transfers even at an unchanged serial. A transfer is capped at 30 M domains. Memory does
+  not grow with the zone: an AXFR streams names straight into the new file, and an IXFR keeps
+  only the names its delta touches and streams the old file through. Only a
   changed `upstream`, `zone` or `tsig_key` resets the serial (full transfer next sync).
 * Blocked domains are the owners of every **CNAME/A/AAAA** record inside the zone, minus the
   apex, normalized by the same rules as §7.2 (so `sub.blocked.example` in the zone becomes

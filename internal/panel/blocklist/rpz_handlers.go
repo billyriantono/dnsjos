@@ -157,6 +157,14 @@ func (s *Service) patchRPZUpstream(w http.ResponseWriter, r *http.Request) {
 		httpx.BadRequest(w, "name must not be empty")
 		return
 	}
+	if req.Upstream != nil {
+		u := strings.TrimSpace(*req.Upstream)
+		if msg := validMasters(u); msg != "" {
+			httpx.BadRequest(w, msg)
+			return
+		}
+		req.Upstream = &u
+	}
 	if req.Zone != nil {
 		z := dnsZone(strings.TrimSpace(*req.Zone))
 		if z == "." {
@@ -346,8 +354,8 @@ func validateRPZCreate(req *api.RPZUpstreamCreate) string {
 	switch {
 	case req.Name == "":
 		return "name is required"
-	case req.Upstream == "":
-		return "upstream is required (host or host:port)"
+	case validMasters(req.Upstream) != "":
+		return validMasters(req.Upstream)
 	case req.Zone == "":
 		return "zone is required"
 	case req.TSIGSecret != "" && req.TSIGKey == "":

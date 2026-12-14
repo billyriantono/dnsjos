@@ -295,6 +295,13 @@ func zoneFile(t *testing.T, s *Service, srcID string) string {
 	return string(b)
 }
 
+// sortedLines sorts a zone file's names: transfers write them in stream order.
+func sortedLines(content string) string {
+	names := strings.Fields(content)
+	slices.Sort(names)
+	return strings.Join(names, "\n") + "\n"
+}
+
 // seedZoneFile stands in for an earlier successful transfer.
 func seedZoneFile(t *testing.T, s *Service, srcID, content string) {
 	t.Helper()
@@ -456,9 +463,88 @@ func TestRPZSlaveAppliesIXFRDelta(t *testing.T) {
 		upID).Scan(&serial, &total); err != nil {
 		t.Fatal(err)
 	}
-	content := zoneFile(t, s, srcID)
+	content := sortedLines(zoneFile(t, s, srcID))
 	if want := "flip.example\nkeep.example\nnew.example\n"; content != want || serial != 12 || total != 3 {
 		t.Fatalf("after delta: serial=%d total=%d content=%q, want serial=12 total=3 content=%q", serial, total, content, want)
+	}
+}
+
+// A dead first master fails over to the next one in the list.
+func TestRPZSlaveFailsOverToNextMaster(t *testing.T) {
+	s, pool := newProfileSvc(t)
+	master := startFakeRPZ(t)
+	master.set(3, "ads.example")
+	srcID, upID := insertUpstream(t, s, master, false)
+	exec(t, pool, `UPDATE rpz_upstreams SET upstream = $2 WHERE id = $1`, upID, "127.0.0.1:1, "+master.addr)
+	if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
+		t.Fatal(err)
+	}
+	if up := loadUpstream(t, s, upID); up.Serial != 3 || up.LastError != "" || zoneFile(t, s, srcID) != "ads.example\n" {
+		t.Fatalf("after failover: serial=%d err=%q file=%q", up.Serial, up.LastError, zoneFile(t, s, srcID))
+	}
+}
+
+// With two masters of one zone the newest serial wins, list order breaks ties, and a
+// master that falls behind is never transferred from while another is level.
+func TestRPZSlaveMastersNewestWins(t *testing.T) {
+	s, pool := newProfileSvc(t)
+	m1, m2 := startFakeRPZ(t), startFakeRPZ(t)
+	m1.set(5, "a.example")
+	m2.set(5, "a.example")
+	srcID, upID := insertUpstream(t, s, m1, false)
+	exec(t, pool, `UPDATE rpz_upstreams SET upstream = $2 WHERE id = $1`, upID, m1.addr+", "+m2.addr)
+	sync := func() {
+		t.Helper()
+		if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	if m1.axfrHit != 1 || m2.axfrHit != 0 {
+		t.Fatalf("first sync: m1 %d / m2 %d AXFRs, want the first master", m1.axfrHit, m2.axfrHit)
+	}
+
+	m2.set(6, "a.example", "b.example") // m1 lags behind
+	sync()
+	if up := loadUpstream(t, s, upID); up.Serial != 6 || m2.deltaHit != 1 ||
+		sortedLines(zoneFile(t, s, srcID)) != "a.example\nb.example\n" {
+		t.Fatalf("newer master: serial=%d deltas=%d file=%q", up.Serial, m2.deltaHit, zoneFile(t, s, srcID))
+	}
+
+	a1, a2, d1, d2 := m1.axfrHit, m2.axfrHit, m1.deltaHit, m2.deltaHit
+	sync() // m1 is behind, m2 level: nothing to do, and never back to m1's older zone
+	if m1.axfrHit != a1 || m2.axfrHit != a2 || m1.deltaHit != d1 || m2.deltaHit != d2 || loadUpstream(t, s, upID).Serial != 6 {
+		t.Fatalf("behind master transferred: serial=%d", loadUpstream(t, s, upID).Serial)
+	}
+}
+
+// When every master is behind the local serial the zone was reset; the sync follows it.
+func TestRPZSlaveFollowsZoneReset(t *testing.T) {
+	s, _ := newProfileSvc(t)
+	master := startFakeRPZ(t)
+	master.set(9, "old.example")
+	srcID, upID := insertUpstream(t, s, master, false)
+	for range 2 {
+		if err := s.rpzSyncUpstream(context.Background(), loadUpstream(t, s, upID), true); err != nil {
+			t.Fatal(err)
+		}
+		master.set(2, "fresh.example")
+	}
+	if up := loadUpstream(t, s, upID); up.Serial != 2 || zoneFile(t, s, srcID) != "fresh.example\n" {
+		t.Fatalf("after reset: serial=%d file=%q", up.Serial, zoneFile(t, s, srcID))
+	}
+}
+
+func TestValidMasters(t *testing.T) {
+	for in, ok := range map[string]bool{
+		"10.0.0.1": true, "10.0.0.1:5353, rpz.example.net": true, "a b,c": true,
+		"[2001:db8::1]:53,2001:db8::2": true,
+		"":                             false, " , ": false, "h:abc": false, "h:0": false, "1.2.3.4:53:1": false,
+		"a,b,c,d,e,f,g,h,i": false,
+	} {
+		if got := validMasters(in) == ""; got != ok {
+			t.Errorf("validMasters(%q) ok = %t, want %t (%s)", in, got, ok, validMasters(in))
+		}
 	}
 }
 
@@ -709,6 +795,10 @@ func TestRPZUpstreamCreateValidation(t *testing.T) {
 	call("POST", "/api/v1/rpz/upstreams", `{"name":"x","upstream":"h:53","zone":"z.","tsig_secret":"abc"}`, 400, nil)
 	call("POST", "/api/v1/rpz/upstreams", `{"name":"x","upstream":"h:53","zone":"z.","interval_s":5}`, 400, nil)
 	call("POST", "/api/v1/rpz/upstreams", `{"name":"","upstream":"h:53","zone":"z."}`, 400, nil)
+	call("POST", "/api/v1/rpz/upstreams", `{"name":"x","upstream":"h:abc","zone":"z."}`, 400, nil)
+	var two api.RPZUpstream
+	call("POST", "/api/v1/rpz/upstreams", `{"name":"two","upstream":"192.0.2.1, 192.0.2.2:5353","zone":"z."}`, 201, &two)
+	call("PATCH", "/api/v1/rpz/upstreams/"+two.ID, `{"upstream":" , "}`, 400, nil)
 }
 
 // PATCH treats TSIG as a pair: setting key+secret works, clearing with tsig_key:"" works,
