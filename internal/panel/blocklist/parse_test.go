@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/colinmarc/cdb"
 )
 
 func TestNormalizeDomain(t *testing.T) {
@@ -116,8 +118,38 @@ func TestWriteAndLookup(t *testing.T) {
 	}
 }
 
-// TestLargeBuildMemory streams 1 M domains and checks the heap stays far below the
-// input size (the production list is ~9.7 M names / 220 MB).
+// The same name from two sources (the TrustPositif URL list and the same zone over RPZ),
+// or twice in one, is written once; each source still reports its own entry count.
+func TestWriteDedupesAcrossSources(t *testing.T) {
+	path, st := writeTmp(t, []input{
+		strInput("url", "trustpositif_domains", "a.com\nb.com\nb.com\n"),
+		strInput("rpz", "rpz_domains", "b.com\nc.com\n"),
+		strInput("ips", "manual_ips", "1.2.3.4\n1.2.3.4/32\n"),
+	}, nil)
+	if st.domains != 3 || st.ips != 1 {
+		t.Fatalf("stats = %+v, want 3 domains / 1 ip", st)
+	}
+	if st.entries["url"] != 3 || st.entries["rpz"] != 2 || st.entries["ips"] != 2 {
+		t.Fatalf("per-source entries = %v, want url 3, rpz 2, ips 2", st.entries)
+	}
+	db, err := cdb.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	records := 0
+	for it := db.Iter(); it.Next(); {
+		records++
+	}
+	if records != 4 {
+		t.Fatalf("cdb holds %d records, want 4 (a, b, c, 1.2.3.4)", records)
+	}
+}
+
+// TestLargeBuildMemory streams 1 M domains and checks the heap stays bounded per key, not
+// per byte of input: the writer index plus keySet's 128-bit hash (~75 MB per million keys
+// at peak, GC headroom included; ~19 MB before deduplication). The production list is
+// ~10.4 M names / 234 MB.
 func TestLargeBuildMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
@@ -158,8 +190,8 @@ func TestLargeBuildMemory(t *testing.T) {
 	if st.domains != n {
 		t.Fatalf("domains = %d", st.domains)
 	}
-	if peak.Load() > 48<<20 {
-		t.Fatalf("peak heap %d MB, want < 48 MB (input is %d MB)", peak.Load()>>20, fi.Size()>>20)
+	if peak.Load() > 128<<20 {
+		t.Fatalf("peak heap %d MB, want < 128 MB (input is %d MB)", peak.Load()>>20, fi.Size()>>20)
 	}
 	if res, _ := lookupCDB(path, fmt.Sprintf("www.host-%d.some-rather-long-domain-name-%d.example.co.id", 123456, 123456%9973)); !res.Blocked {
 		t.Fatalf("lookup miss: %+v", res)

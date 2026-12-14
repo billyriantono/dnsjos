@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"net/http"
@@ -37,7 +38,7 @@ const (
 	userAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 	keepBuilds = 3
 	// Bump when parsing/encoding changes so unchanged inputs still rebuild.
-	builderVersion = "1"
+	builderVersion = "2" // 2: one CDB record per key across sources
 )
 
 var errBusy = errors.New("a blocklist build is already running")
@@ -463,11 +464,13 @@ type stats struct {
 	entries                            map[string]int
 }
 
-// writeCDB streams every input line by line into a CDB at f and fsyncs it. Duplicates
-// are written as-is (dnsdist uses the first match), so memory is the writer's 8-byte
-// index entry per key, never the keys themselves.
+// writeCDB streams every input line by line into a CDB at f and fsyncs it. A key listed
+// by several sources (e.g. the TrustPositif URL list and the same list over RPZ) or twice
+// in one is written once; st.entries still counts each source's own entries. Memory is
+// the writer's index entry plus a 128-bit hash per key (keySet), never the keys themselves.
 func writeCDB(ctx context.Context, f *os.File, inputs []input, wl map[string]struct{}, allowIPs []netip.Prefix) (st stats, err error) {
 	st.entries = map[string]int{}
+	seen := newKeySet()
 	// Hide f's Close so Writer.Close only finalizes; we fsync and close ourselves.
 	w, err := cdb.NewWriter(struct{ io.WriteSeeker }{f}, nil)
 	if err != nil {
@@ -497,9 +500,13 @@ func writeCDB(ctx context.Context, f *os.File, inputs []input, wl map[string]str
 					st.skipped++
 				} else if whitelisted(wl, name) {
 					st.whitelisted++
-				} else if err = w.Put(keys.DomainKey(name), nil); err == nil {
-					st.domains++
+				} else {
 					n++
+					if k := keys.DomainKey(name); seen.add(k) {
+						if err = w.Put(k, nil); err == nil {
+							st.domains++
+						}
+					}
 				}
 			case isIPKind(in.kind):
 				if !eachIPv4(line, func(a netip.Addr) {
@@ -508,9 +515,13 @@ func writeCDB(ctx context.Context, f *os.File, inputs []input, wl map[string]str
 					}
 					if _, ok := wl[a.String()]; ok || slices.ContainsFunc(allowIPs, func(p netip.Prefix) bool { return p.Contains(a) }) {
 						st.whitelisted++
-					} else if err = w.Put(keys.IPv4Key(a), nil); err == nil {
-						st.ips++
+					} else {
 						n++
+						if k := keys.IPv4Key(a); seen.add(k) {
+							if err = w.Put(k, nil); err == nil {
+								st.ips++
+							}
+						}
 					}
 				}) {
 					st.skipped++
@@ -531,6 +542,29 @@ func writeCDB(ctx context.Context, f *os.File, inputs []input, wl map[string]str
 		return st, err
 	}
 	return st, f.Sync()
+}
+
+// keySet remembers which CDB keys a build has written. It keeps two independently seeded
+// 64-bit maphashes per key (~27 bytes per entry, about 285 MB at 10 M keys) instead of
+// the key itself. ponytail: a false "already written" needs a 128-bit collision, ~1e-24
+// at 20 M keys; store the keys if that ever stops being negligible.
+type keySet struct {
+	s1, s2 maphash.Seed
+	m      map[[2]uint64]struct{}
+}
+
+func newKeySet() *keySet {
+	return &keySet{maphash.MakeSeed(), maphash.MakeSeed(), map[[2]uint64]struct{}{}}
+}
+
+// add records k and reports whether it was new.
+func (k *keySet) add(key []byte) bool {
+	h := [2]uint64{maphash.Bytes(k.s1, key), maphash.Bytes(k.s2, key)}
+	if _, ok := k.m[h]; ok {
+		return false
+	}
+	k.m[h] = struct{}{}
+	return true
 }
 
 func (s *Service) saveChanges(ctx context.Context, id int64, changes map[string]bool) error {
