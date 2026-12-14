@@ -161,7 +161,7 @@ func TestRenderTProxyRPFilter(t *testing.T) {
 	script := string(f.Script)
 	if !strings.Contains(script, "RP_STATE=/var/lib/dnsjos/dnsjos-tproxy-rpfilter.state") ||
 		!strings.Contains(script, "echo 0 > \"$f\"") ||
-		!strings.Contains(script, "for i in eth0 eth1.100; do") {
+		!strings.Contains(script, "for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/eth0/rp_filter /proc/sys/net/ipv4/conf/eth1.100/rp_filter; do") {
 		t.Errorf("apply script does not disable rp_filter per interface:\n%s", script)
 	}
 	cleanup := string(f.Cleanup)
@@ -180,6 +180,49 @@ func TestRenderTProxyRPFilter(t *testing.T) {
 				t.Errorf("%s script is not valid shell: %v\n%s\n%s", name, err, out, body)
 			}
 		}
+	}
+}
+
+// The rp_filter scripts, run against a fake /proc: "all" is zeroed with the listed
+// interfaces (the kernel uses the max of both), an interface added to the list later is
+// saved too, and cleanup restores every original value.
+func TestRPFilterScriptsRestoreEverything(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "conf")
+	for name, v := range map[string]string{"all": "1", "eth0": "2", "eth1": "1"} {
+		if err := os.MkdirAll(filepath.Join(conf, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(conf, name, "rp_filter"), []byte(v+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(body string) {
+		t.Helper()
+		body = strings.ReplaceAll(body, "/proc/sys/net/ipv4/conf", conf)
+		body = strings.ReplaceAll(body, "/var/lib/dnsjos", dir)
+		if out, err := exec.Command("sh", "-c", "set -eu\n"+body).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s\n%s", err, out, body)
+		}
+	}
+	get := func(name string) string {
+		b, _ := os.ReadFile(filepath.Join(conf, name, "rp_filter"))
+		return strings.TrimSpace(string(b))
+	}
+
+	apply, _ := rpFilterScripts([]string{"eth0"})
+	run(apply)
+	if get("all") != "0" || get("eth0") != "0" || get("eth1") != "1" {
+		t.Fatalf("after eth0: all=%s eth0=%s eth1=%s, want 0 0 1", get("all"), get("eth0"), get("eth1"))
+	}
+	apply, cleanup := rpFilterScripts([]string{"eth0", "eth1"})
+	run(apply)
+	if get("eth1") != "0" {
+		t.Fatalf("eth1 added later not zeroed: %s", get("eth1"))
+	}
+	run(cleanup)
+	if get("all") != "1" || get("eth0") != "2" || get("eth1") != "1" {
+		t.Fatalf("after cleanup: all=%s eth0=%s eth1=%s, want 1 2 1", get("all"), get("eth0"), get("eth1"))
 	}
 }
 
@@ -224,6 +267,11 @@ func TestRenderRedirectRestoresRPFilter(t *testing.T) {
 	if !strings.Contains(string(f.Script), "RP_STATE=") ||
 		!strings.Contains(string(f.Cleanup), "RP_STATE=") {
 		t.Errorf("redirect scripts must restore a previous rp_filter change:\n%s\n%s", f.Script, f.Cleanup)
+	}
+	// Leftover TPROXY policy routing from a previous tproxy-mode apply is removed too.
+	if !strings.Contains(string(f.Script), "ip rule del fwmark 0x5315/0xffffffff lookup 5315") ||
+		!strings.Contains(string(f.Script), "ip route flush table 5315") {
+		t.Errorf("redirect mode must drop TPROXY policy routing:\n%s", f.Script)
 	}
 }
 

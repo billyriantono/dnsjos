@@ -142,9 +142,11 @@ type clientSock struct {
 	last time.Time
 }
 
-// udpBackend is one connected socket to dnsdist plus the transaction ids it owns.
+// udpBackend is one connected socket to dnsdist plus the transaction ids it owns. Its own
+// lock keeps the per-query bookkeeping of one backend off the others' (and the relay's).
 type udpBackend struct {
 	conn    *net.UDPConn
+	mu      sync.Mutex // guards pending and nextID
 	pending map[uint16]pending
 	nextID  uint16
 }
@@ -161,7 +163,7 @@ type relay struct {
 	tcp4     net.Listener
 	tcp6     net.Listener
 
-	mu         sync.Mutex
+	mu         sync.Mutex // guards the fields below; per-query ids are on each udpBackend
 	clientConn map[netip.AddrPort]*clientSock
 	local      map[netip.Addr]bool
 	localAt    time.Time
@@ -249,23 +251,20 @@ func (r *relay) readUDP(conn *net.UDPConn) {
 func (r *relay) forwardUDP(src, dst netip.AddrPort, payload []byte) bool {
 	origID := binary.BigEndian.Uint16(payload[0:2])
 	b := r.backends[backendIndex(src, len(r.backends))]
-	id, ok := r.allocID(b)
+	id, ok := b.reserve(pending{src: src, dst: dst, origID: origID, at: time.Now()})
 	if !ok {
 		return false
 	}
 	binary.BigEndian.PutUint16(payload[0:2], id)
-	r.mu.Lock()
-	b.pending[id] = pending{src: src, dst: dst, origID: origID, at: time.Now()}
-	r.mu.Unlock()
 
 	hdr := proxyHeader(src, dst, false)
 	msg := make([]byte, 0, len(hdr)+len(payload))
 	msg = append(msg, hdr...)
 	msg = append(msg, payload...)
 	if _, err := b.conn.Write(msg); err != nil {
-		r.mu.Lock()
+		b.mu.Lock()
 		delete(b.pending, id)
-		r.mu.Unlock()
+		b.mu.Unlock()
 		return false
 	}
 	return true
@@ -288,12 +287,12 @@ func (r *relay) readBackend(b *udpBackend) {
 			continue
 		}
 		id := binary.BigEndian.Uint16(buf[0:2])
-		r.mu.Lock()
+		b.mu.Lock()
 		p, ok := b.pending[id]
 		if ok {
 			delete(b.pending, id)
 		}
-		r.mu.Unlock()
+		b.mu.Unlock()
 		if !ok {
 			continue
 		}
@@ -403,15 +402,18 @@ func (r *relay) clientSocket(from netip.AddrPort) (*net.UDPConn, error) {
 	return c, nil
 }
 
-func (r *relay) allocID(b *udpBackend) (uint16, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// reserve picks a free non-zero transaction id and records p under it in one step, so
+// two readers sharing a backend can never be handed the same id.
+func (b *udpBackend) reserve(p pending) (uint16, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if len(b.pending) >= 65535 { // every non-zero id is in flight; do not scan under the lock
 		return 0, false
 	}
 	for i := 0; i < 65536; i++ {
 		b.nextID++
 		if _, used := b.pending[b.nextID]; !used && b.nextID != 0 {
+			b.pending[b.nextID] = p
 			return b.nextID, true
 		}
 	}
@@ -431,14 +433,16 @@ func (r *relay) expire() {
 			cutoff := time.Now().Add(-5 * time.Second)
 			idle := time.Now().Add(-5 * time.Minute)
 			var stale []*net.UDPConn
-			r.mu.Lock()
 			for _, b := range r.backends {
+				b.mu.Lock()
 				for id, p := range b.pending {
 					if p.at.Before(cutoff) {
 						delete(b.pending, id)
 					}
 				}
+				b.mu.Unlock()
 			}
+			r.mu.Lock()
 			for from, c := range r.clientConn {
 				if c.last.Before(idle) {
 					delete(r.clientConn, from)
@@ -679,56 +683,4 @@ func tcpAddrPort(a net.Addr) netip.AddrPort {
 
 func isClosed(err error) bool {
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EBADF)
-}
-
-// PROXY protocol v2 (https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt).
-const (
-	proxyV2Signature = "\r\n\r\n\x00\r\nQUIT\n"
-	proxyV2Version   = 0x21 // version 2, command PROXY
-	proxyFamTCP4     = 0x11
-	proxyFamUDP4     = 0x12
-	proxyFamTCP6     = 0x21
-	proxyFamUDP6     = 0x22
-)
-
-// proxyHeader builds a PROXY v2 header for a query forwarded to dnsdist.
-func proxyHeader(src, dst netip.AddrPort, tcp bool) []byte {
-	srcAddr, dstAddr := src.Addr().Unmap(), dst.Addr().Unmap()
-	var fam byte
-	switch {
-	case srcAddr.Is4() && tcp:
-		fam = proxyFamTCP4
-	case srcAddr.Is4():
-		fam = proxyFamUDP4
-	case tcp:
-		fam = proxyFamTCP6
-	default:
-		fam = proxyFamUDP6
-	}
-	addrLen := 4
-	if !srcAddr.Is4() {
-		addrLen = 16
-	}
-	var b bytes.Buffer
-	b.Grow(16 + 2*addrLen + 4)
-	b.WriteString(proxyV2Signature)
-	b.WriteByte(proxyV2Version)
-	b.WriteByte(fam)
-	var l [2]byte
-	binary.BigEndian.PutUint16(l[:], uint16(2*addrLen+4))
-	b.Write(l[:])
-	if srcAddr.Is4() {
-		s4, d4 := srcAddr.As4(), dstAddr.As4()
-		b.Write(s4[:])
-		b.Write(d4[:])
-	} else {
-		s16, d16 := srcAddr.As16(), dstAddr.As16()
-		b.Write(s16[:])
-		b.Write(d16[:])
-	}
-	var ports [4]byte
-	binary.BigEndian.PutUint16(ports[0:2], src.Port())
-	binary.BigEndian.PutUint16(ports[2:4], dst.Port())
-	b.Write(ports[:])
-	return b.Bytes()
 }
