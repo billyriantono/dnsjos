@@ -314,3 +314,36 @@ func TestChannelsAPI(t *testing.T) {
 		t.Fatalf("test: %v %s", err, rec.Body)
 	}
 }
+
+func TestBackupRule(t *testing.T) {
+	_, pool := setup(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	got := func(at time.Time) string {
+		t.Helper()
+		fs, err := backups(ctx, pool, at, nil)
+		if err != nil || len(fs) > 1 {
+			t.Fatal(err, fs)
+		}
+		if len(fs) == 0 {
+			return ""
+		}
+		return fs[0].summary
+	}
+	exec(t, pool, `INSERT INTO backups (status, trigger, started_at, error) VALUES ('ok', 'schedule', $1, ''), ('failed', 'schedule', $2, 'R2: HTTP 403 AccessDenied')`,
+		now.Add(-3*time.Hour), now.Add(-time.Hour))
+	if s := got(now); s != "" {
+		t.Fatalf("backups off: %q", s)
+	}
+	exec(t, pool, `INSERT INTO settings (key, value) VALUES ('backup', '{"enabled": true}')`)
+	if s := got(now); s != "Database backup failed: R2: HTTP 403 AccessDenied" {
+		t.Fatalf("failed: %q", s)
+	}
+	exec(t, pool, `INSERT INTO backups (status, trigger, started_at) VALUES ('ok', 'schedule', $1), ('running', 'manual', $1)`, now)
+	if s := got(now.Add(time.Hour)); s != "" {
+		t.Fatalf("fine: %q", s)
+	}
+	if s := got(now.Add(27 * time.Hour)); s != "No database backup for 1d 3h: check Settings → Database backups" {
+		t.Fatalf("stale: %q", s)
+	}
+}
