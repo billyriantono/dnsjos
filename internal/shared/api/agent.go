@@ -66,6 +66,7 @@ type Heartbeat struct {
 	ApplyError           string        `json:"apply_error"`
 	BlocklistSHA256      string        `json:"blocklist_sha256"`
 	BlocklistError       string        `json:"blocklist_error"`
+	DNSProbe             string        `json:"dns_probe"` // "" = a test query to the local dnsdist got a proper reply
 	System               SystemStats   `json:"system"`
 	Counters             Counters      `json:"counters"`
 	LatencyAvgMs         float64       `json:"latency_avg_ms"`

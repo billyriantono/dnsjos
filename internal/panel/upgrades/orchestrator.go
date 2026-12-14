@@ -1,8 +1,10 @@
 package upgrades
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,6 +34,7 @@ type step struct {
 	fromVersion              string // config: the version the node is pinned back to on failure
 	applied                  *int   // config: applied_config_version
 	applyErr                 string // config: the last heartbeat's apply_error
+	hb                       *api.Heartbeat
 }
 
 // tick advances the single running run: at most one node is ever in progress, and the
@@ -53,11 +56,11 @@ func (s *svc) tick(ctx context.Context) error {
 			err := tx.QueryRow(ctx, `SELECT s.position, s.status, s.started_at, n.id, n.name, n.status, n.deleted_at IS NOT NULL,
 					CASE $2 WHEN 'agent' THEN n.agent_version WHEN 'config' THEN '' ELSE n.dnsdist_version END,
 					n.last_seen_at, n.last_upgrade, s.from_version, n.applied_config_version,
-					coalesce(n.last_heartbeat->>'apply_error', '')
+					coalesce(n.last_heartbeat->>'apply_error', ''), n.last_heartbeat
 				FROM upgrade_run_steps s JOIN nodes n ON n.id = s.node_id
 				WHERE s.run_id = $1 AND s.status IN ('pending', 'running') ORDER BY s.position LIMIT 1`, rn.id, rn.kind).
 				Scan(&st.position, &st.status, &st.startedAt, &st.nodeID, &st.name, &st.nodeStatus, &st.deleted,
-					&st.version, &st.lastSeen, &st.last, &st.fromVersion, &st.applied, &st.applyErr)
+					&st.version, &st.lastSeen, &st.last, &st.fromVersion, &st.applied, &st.applyErr, &st.hb)
 			if db.IsNotFound(err) {
 				if rn.kind == api.UpgradeConfig { // nodes skipped while offline get the rolled-out version when back
 					if _, err := tx.Exec(ctx, `UPDATE nodes SET config_pin = NULL WHERE config_pin IS NOT NULL
@@ -192,70 +195,69 @@ func (s *svc) gate(ctx context.Context, tx pgx.Tx, rn run, st step, now time.Tim
 	switch {
 	case st.version != rn.target:
 		reason = fmt.Sprintf("node reports %q, want %q", st.version, rn.target)
-	case st.nodeStatus != api.NodeOnline: // online = dnsdist running, no apply/blocklist error, all backends up
-		reason = "node is " + st.nodeStatus
+	case st.nodeStatus != api.NodeOnline && degradedBy(st.hb) != "": // some backends down is tolerated
+		reason = "node is " + st.nodeStatus + ": " + degradedBy(st.hb)
 	case st.lastSeen == nil || now.Sub(*st.lastSeen) > time.Duration(3*s.d.Settings.Get().AgentHeartbeatIntervalS)*time.Second:
 		reason = "no fresh heartbeat"
 	case rn.kind == api.UpgradeAgent: // agent restarts do not touch dnsdist (SPEC §18)
 	case !this:
 		reason = "waiting for the node's upgrade result"
-	default:
-		reason, err = s.qpsGate(ctx, tx, st, now)
+	case st.hb != nil && st.hb.DNSProbe != "":
+		reason = "test query failed: " + st.hb.DNSProbe
 	}
 	return reason, false, err
 }
 
 // configGate: the node applied the config it is now served, is online with a fresh
-// heartbeat, and its traffic came back (an apply restarts dnsdist). The node was online
-// when the step started, so any apply error now is from this version.
+// heartbeat, and a test query to it got a proper reply (an apply restarts dnsdist; its
+// qps is no proof, clients may have moved to another node meanwhile). A node may start its
+// step degraded, so an apply error naming another version ("config vN: …") is left over
+// from before the step and is waited out, not failed on.
 func (s *svc) configGate(ctx context.Context, tx pgx.Tx, st step, now time.Time) (reason string, fatal bool, err error) {
-	if st.applyErr != "" {
-		return "apply failed on the node: " + st.applyErr, true, nil
-	}
 	want, ok, err := s.desired(ctx, tx, st.nodeID)
+	stale := strings.HasPrefix(st.applyErr, "config v") && !strings.HasPrefix(st.applyErr, fmt.Sprintf("config v%d:", want))
 	switch {
 	case err != nil:
 		return "", false, err
+	case st.applyErr != "" && !stale:
+		return "apply failed on the node: " + st.applyErr, true, nil
 	case !ok:
 		return "the node's profile has no published version", true, nil
 	case st.applied == nil || *st.applied != want:
 		reason = fmt.Sprintf("waiting for the node to apply config %d", want)
-	case st.nodeStatus != api.NodeOnline:
-		reason = "node is " + st.nodeStatus
+	case st.nodeStatus != api.NodeOnline && degradedBy(st.hb) != "":
+		reason = "node is " + st.nodeStatus + ": " + degradedBy(st.hb)
 	case st.lastSeen == nil || !st.lastSeen.After(*st.startedAt) ||
 		now.Sub(*st.lastSeen) > time.Duration(3*s.d.Settings.Get().AgentHeartbeatIntervalS)*time.Second:
 		reason = "no fresh heartbeat"
-	default:
-		reason, err = s.qpsGate(ctx, tx, st, now)
+	case st.hb != nil && st.hb.DNSProbe != "":
+		reason = "test query failed: " + st.hb.DNSProbe
 	}
 	return reason, false, err
 }
 
-// qpsGate: traffic must be back to ≥ 50% of the 5 minutes before the upgrade (when that
-// was > 1 qps), measured over up to 2 whole minutes after the upgrade started.
-func (s *svc) qpsGate(ctx context.Context, tx pgx.Tx, st step, now time.Time) (string, error) {
-	start := st.startedAt.Truncate(time.Minute)
-	from := now.Truncate(time.Minute).Add(-2 * time.Minute)
-	if f := start.Add(time.Minute); f.After(from) {
-		from = f
+// degradedBy names what makes a degraded node unfit after a config apply, or "" when it
+// is degraded only by some (not all) backends down: an upstream that died is not the
+// config's doing and must not fail every rollout; the DNS probe proves the node resolves.
+func degradedBy(hb *api.Heartbeat) string {
+	switch {
+	case hb == nil:
+		return "no heartbeat"
+	case !hb.DnsdistRunning:
+		return "dnsdist is not running"
+	case hb.ApplyError != "":
+		return "apply error: " + hb.ApplyError
+	case hb.BlocklistError != "":
+		return "blocklist error: " + hb.BlocklistError
 	}
-	var before, after float64
-	if err := tx.QueryRow(ctx, `SELECT
-			coalesce(sum(queries) FILTER (WHERE ts >= $2::timestamptz - interval '5 minutes' AND ts < $2), 0),
-			coalesce(sum(queries) FILTER (WHERE ts >= $3), 0)
-		FROM metrics_minutely WHERE node_id = $1 AND ts >= $2::timestamptz - interval '5 minutes'`,
-		st.nodeID, start, from).Scan(&before, &after); err != nil {
-		return "", err
+	var down []string
+	for _, b := range hb.Backends {
+		if strings.EqualFold(b.State, "down") {
+			down = append(down, cmp.Or(b.Name, b.Address))
+		}
 	}
-	if before /= 300; before <= 1 {
-		return "", nil
+	if len(down) > 0 && len(down) == len(hb.Backends) {
+		return "all backends down (" + strings.Join(down, ", ") + ")"
 	}
-	secs := now.Sub(from).Seconds()
-	if secs < 30 {
-		return fmt.Sprintf("measuring qps (was %.1f before the upgrade)", before), nil
-	}
-	if cur := after / secs; cur < before/2 {
-		return fmt.Sprintf("qps %.1f, want ≥ %.1f (half of the pre-upgrade %.1f)", cur, before/2, before), nil
-	}
-	return "", nil
+	return ""
 }

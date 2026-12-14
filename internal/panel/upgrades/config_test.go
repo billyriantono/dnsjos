@@ -178,3 +178,44 @@ func TestStagedConfigRolloutSkipsOfflineNode(t *testing.T) {
 		t.Fatal("a finished run must release the offline node's pin")
 	}
 }
+
+// A dead recursor degrades every node; the publish that removes it must still roll out.
+func TestStagedConfigRolloutOverDegradedNodes(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	var prof string
+	e.scalar(`INSERT INTO config_profiles (name) VALUES ('edge') RETURNING id`, &prof)
+	for v := 1; v <= 2; v++ {
+		e.run(`INSERT INTO config_versions (profile_id, version, spec, published) VALUES ($1, $2, $3, $4)`, prof, v, api.DefaultConfigSpec(), v == 1)
+	}
+	a := e.node("ns-a", "2.0.0-1", 100)
+	b := e.node("ns-b", "2.0.0-1", 1000)
+	e.run("UPDATE nodes SET profile_id = $1 WHERE id = ANY($2)", prof, []string{a, b})
+	// ns-a also carries an apply error from an older version: not this rollout's failure.
+	e.run(`UPDATE nodes SET status = 'degraded', applied_config_version = 1 WHERE id = ANY($1)`, []string{a, b})
+	e.run(`UPDATE nodes SET last_heartbeat = '{"apply_error": "config v7: boom"}' WHERE id = $1`, a)
+
+	var runID int64
+	if err := pgx.BeginFunc(ctx, e.pool, func(tx pgx.Tx) error {
+		var err error
+		if runID, err = StartConfigRollout(ctx, tx, prof, 2, nil, e.now); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "UPDATE config_versions SET published = true WHERE profile_id = $1 AND version = 2", prof)
+		return err
+	}); err != nil {
+		t.Fatal("degraded nodes must not block a config rollout:", err)
+	}
+	e.tick() // ns-a released while ns-b is still degraded
+	e.tick() // the stale apply error is not fatal
+	if got := statuses(e.get(runID)); got != "running ns-a=running,ns-b=pending" {
+		t.Fatal(got)
+	}
+	e.now = e.now.Add(15 * time.Second)
+	want, _, _ := nodes.DesiredConfigVersion(ctx, e.pool, a)
+	e.run(`UPDATE nodes SET applied_config_version = $3, status = 'online', last_seen_at = $2, last_heartbeat = '{}' WHERE id = $1`, a, e.now, want)
+	e.tick() // ns-a fixed by v2 → ns-b released
+	if got := statuses(e.get(runID)); got != "running ns-a=ok,ns-b=running" {
+		t.Fatal(got, e.get(runID).Steps[0].Message)
+	}
+}
