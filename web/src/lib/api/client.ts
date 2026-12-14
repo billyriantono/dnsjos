@@ -1,6 +1,7 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import type {
   AnalyticsKind,
+  AnalyticsNameReport,
   AnalyticsQuery,
   AnalyticsReport,
   AllowEntry,
@@ -256,6 +257,7 @@ export const api = {
     report: (q: AnalyticsQuery = {}) => get<AnalyticsReport>(`${V1}/analytics${qs({ ...q })}`),
     /** URL for an <a href download>; the filename carries kind and range. */
     csvUrl: (q: AnalyticsQuery & { kind: AnalyticsKind }) => `${V1}/analytics.csv${qs({ ...q })}`,
+    name: (q: AnalyticsQuery & { name: string }) => get<AnalyticsNameReport>(`${V1}/analytics/name${qs({ ...q })}`),
   },
   offenders: {
     list: (q: OffendersQuery = {}) => get<List<Offender>>(`${V1}/offenders${qs({ ...q })}`),
@@ -327,6 +329,7 @@ export const qk = {
   allowlist: ['allowlist'] as const,
   blocked: (q: BlockedReportQuery) => ['reports', 'blocked', q] as const,
   analytics: (q: AnalyticsQuery) => ['analytics', q] as const,
+  analyticsName: (q: AnalyticsQuery & { name: string }) => ['analytics', 'name', q] as const,
   offenders: (q: OffendersQuery) => ['offenders', q] as const,
   users: ['users'] as const,
   apiTokens: ['api-tokens'] as const,
@@ -436,8 +439,10 @@ export const useBlocklistChanges = (id: number, q: BlocklistChangesQuery) =>
 export const useAllowlist = () => useQuery({ queryKey: qk.allowlist, queryFn: api.allowlist.list })
 export const useBlockedReport = (q: BlockedReportQuery) =>
   useQuery({ queryKey: qk.blocked(q), queryFn: () => api.reports.blocked(q) })
-export const useAnalytics = (q: AnalyticsQuery) =>
-  useQuery({ queryKey: qk.analytics(q), queryFn: () => api.analytics.report(q) })
+export const useAnalytics = (q: AnalyticsQuery, enabled = true) =>
+  useQuery({ queryKey: qk.analytics(q), queryFn: () => api.analytics.report(q), enabled, placeholderData: keepPreviousData })
+export const useAnalyticsName = (q: AnalyticsQuery & { name: string }) =>
+  useQuery({ queryKey: qk.analyticsName(q), queryFn: () => api.analytics.name(q), enabled: q.name !== '' })
 export const useOffenders = (q: OffendersQuery = {}) =>
   useQuery({ queryKey: qk.offenders(q), queryFn: () => api.offenders.list(q), refetchInterval: LIVE })
 export const useAPITokens = () => useQuery({ queryKey: qk.apiTokens, queryFn: api.apiTokens.list })

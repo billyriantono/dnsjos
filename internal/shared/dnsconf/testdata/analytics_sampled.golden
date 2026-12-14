@@ -66,6 +66,6 @@ setServerPolicyLuaFFIPerThread("whashedLatency", [[
 
 -- Analytics: every answer (forwarded, cache hit, self-answered) to the agent.
 local analytics = newFrameStreamTcpLogger("[::1]:6101")
-addResponseAction(ProbaRule(1 / 10), DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-response"})
-addCacheHitResponseAction(ProbaRule(1 / 10), DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-cachehit"})
-addSelfAnsweredResponseAction(ProbaRule(1 / 10), DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-self"})
+addResponseAction(AndRule{ProbaRule(1 / 10), NotRule(AndRule{QNameRule("."), QTypeRule(DNSQType.NS)})}, DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-response"})
+addCacheHitResponseAction(AndRule{ProbaRule(1 / 10), NotRule(AndRule{QNameRule("."), QTypeRule(DNSQType.NS)})}, DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-cachehit"})
+addSelfAnsweredResponseAction(AndRule{ProbaRule(1 / 10), NotRule(AndRule{QNameRule("."), QTypeRule(DNSQType.NS)})}, DnstapLogResponseAction("dns1.example", analytics), {name = "dnsjos-analytics-self"})

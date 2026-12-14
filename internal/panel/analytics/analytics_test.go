@@ -337,3 +337,186 @@ func TestReport(t *testing.T) {
 		t.Fatalf("csv: %q", recs)
 	}
 }
+
+func TestPattern(t *testing.T) {
+	for name, want := range map[string]string{
+		"100.1.168.192.in-addr.arpa":       "reverse",
+		"_5222._https.web.whatsapp.com":    "service",
+		"_dns.resolver.arpa":               "service",
+		"wpad":                             "local",
+		"printer.hgu_lan":                  "local",
+		"api.whatsapp.net.192.168.1.1":     "local",
+		"printer.home.arpa":                "local",
+		"7xq2mz9kw4trb.com":                "random", // letters and digits interleaved
+		"www.qmvtrdkwzbhl7ec.net":          "random", // digits inside letters
+		"zkqvrtwmbplxnhg.co":               "random", // hardly any vowels
+		"k4ghx72mzr9wq.dev":                "random",
+		"id-sso.example.com":               "other",
+		"telemetry2026.com":                "other", // a year is not random
+		"examplecdn.com":                   "other", // short
+		"googlevideo.com":                  "other",
+		"shop.examplegrocer.co.id":         "other",
+		"_xmpp-client._tcp.chat.example.c": "service",
+	} {
+		if got := pattern(name); got != want {
+			t.Errorf("pattern(%q) = %s, want %s", name, got, want)
+		}
+	}
+	if g := groupOf(api.AnalyticsGroupDomain, "wpad.home-gw.examplefiber.net.id"); g != "examplefiber.net.id" {
+		t.Errorf("registered domain: %s", g)
+	}
+	if g := groupOf(api.AnalyticsGroupDomain, "wpad"); g != "wpad" {
+		t.Errorf("no registered domain: %s", g)
+	}
+}
+
+func TestReportBreakdowns(t *testing.T) {
+	s, pool, a, b := setup(t)
+	ctx := context.Background()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	post(t, s, a, batch(today, 1))
+	post(t, s, a, batch(yesterday, 1))
+	nb := batch(today, 1)
+	nb.Total, nb.ByRcode = 50, map[string]int64{"NOERROR": 40, "SERVFAIL": 10}
+	post(t, s, b, nb)
+	for _, q := range []string{
+		`INSERT INTO blocked_daily (day, node_id, qname, qtype, count) VALUES ($1, $3, 'x.example', 'A', 7), ($2, $3, 'x.example', 'A', 5), ($1, $4, 'y.example', 'A', 1)`,
+		`INSERT INTO metrics_minutely (node_id, ts, cache_hits, cache_misses) VALUES ($3, $1::date + interval '1 minute', 30, 10), ($4, $1::date + interval '2 minute', 0, 60), ($3, $1::date - 30, 999, 0)`,
+		`INSERT INTO audit_log (at, action, target_type, target_id, details) VALUES
+			($1::date + interval '1 hour', 'config_version.publish', 'profile', 'p', '{"version": 23}'),
+			($1::date + interval '2 hour', 'auth.login', '', '', '{}'),
+			($1::date + interval '3 hour', 'node.command', 'node', $4::text, '{"type": "upgrade_dnsdist"}'),
+			($1::date + interval '4 hour', 'upgrade.create', 'upgrade_run', '1', jsonb_build_object('kind', 'agent', 'target_version', 'abc123', 'node_ids', jsonb_build_array($4::text))),
+			($1::date - 30, 'blocklist.source.create', 'blocklist_source', 's', '{"name": "old"}')`,
+	} {
+		// The CTE types $2..$4, so a statement that leaves one unused still takes all four.
+		if _, err := pool.Exec(ctx, "WITH _ AS (SELECT $2::date, $3::uuid, $4::uuid) "+q, today, yesterday, a, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := report(t, s, "")
+	last := r.ByDay[len(r.ByDay)-1]
+	if last.Day != today || last.Total != 150 || last.ByRcode["NOERROR"] != 120 || last.ByRcode["SERVFAIL"] != 10 || last.Blocked != 8 {
+		t.Fatalf("today: %+v", last)
+	}
+	if r.ByDay[len(r.ByDay)-2].Blocked != 5 || r.Blocked != 13 {
+		t.Fatalf("blocked: %d / %+v", r.Blocked, r.ByDay)
+	}
+	if len(r.ByNode) != 2 || r.ByNode[0].Name != "a" || r.ByNode[0].Total != 200 || r.ByNode[0].Days != 2 ||
+		r.ByNode[0].ByDay[len(r.ByDay)-1] != 100 || r.ByNode[1].Name != "b" || r.ByNode[1].Days != 1 || r.ByNode[1].ByRcode["SERVFAIL"] != 10 {
+		t.Fatalf("by_node: %+v", r.ByNode)
+	}
+	if r.CacheHits != 30 || r.CacheMisses != 70 {
+		t.Fatalf("cache: %d/%d", r.CacheHits, r.CacheMisses)
+	}
+	var labels []string
+	for _, e := range r.Events {
+		labels = append(labels, e.Label)
+	}
+	if got := strings.Join(labels, "|"); got != "Config v23 published|Node command upgrade dnsdist|agent upgrade to abc123" {
+		t.Fatalf("events: %s", got)
+	}
+	if r.Events[1].NodeID != b {
+		t.Fatalf("node event: %+v", r.Events[1])
+	}
+
+	r = report(t, s, "node_id="+a)
+	if len(r.ByNode) != 1 || r.Blocked != 12 || r.CacheHits != 30 || r.CacheMisses != 10 || len(r.Events) != 1 {
+		t.Fatalf("node a: blocked %d cache %d/%d events %+v", r.Blocked, r.CacheHits, r.CacheMisses, r.Events)
+	}
+	if r = report(t, s, "node_id="+b); len(r.Events) != 3 {
+		t.Fatalf("node b events: %+v", r.Events)
+	}
+}
+
+func TestReportGroups(t *testing.T) {
+	s, _, a, b := setup(t)
+	nx := batch(today, 1)
+	nx.ByRcode = map[string]int64{"NOERROR": 50, "NXDOMAIN": 50}
+	nx.Tops = map[string][]api.AnalyticsTopItem{"nxdomain": {
+		{Name: "7xq2mz9kw4trb.com", Count: 20}, {Name: "k4ghx72mzr9wq.dev", Count: 10}, {Name: "wpad.home-gw.examplefiber.net.id", Count: 6},
+		{Name: "mail.home-gw.examplefiber.net.id", Count: 4}, {Name: "printer.lan", Count: 3}, {Name: "id-sso.example.com", Count: 2, Error: 1},
+	}}
+	post(t, s, a, nx)
+	nb := batch(today, 1)
+	nb.ByRcode = map[string]int64{"NXDOMAIN": 10}
+	nb.Tops = map[string][]api.AnalyticsTopItem{"nxdomain": {{Name: "7xq2mz9kw4trb.com", Count: 5}}}
+	post(t, s, b, nb)
+
+	r := report(t, s, "kind=nxdomain&group=pattern")
+	if r.Itemised != 50 || r.GroupsTotal != 3 || len(r.Top) != 0 {
+		t.Fatalf("pattern: itemised %d groups %d top %+v", r.Itemised, r.GroupsTotal, r.Top)
+	}
+	g := r.Groups[0]
+	if g.Key != "random" || g.Names != 2 || g.Count != 35 || math.Abs(g.Share-35.0/60) > 1e-9 || g.Approximate ||
+		strings.Join(g.Examples, ",") != "7xq2mz9kw4trb.com,k4ghx72mzr9wq.dev" {
+		t.Fatalf("random: %+v", g)
+	}
+	if r.Groups[1].Key != "other" || r.Groups[1].Count != 12 || !r.Groups[1].Approximate || r.Groups[2].Key != "local" {
+		t.Fatalf("groups: %+v", r.Groups)
+	}
+
+	r = report(t, s, "kind=nxdomain&group=domain&limit=1")
+	if r.GroupsTotal != 5 || len(r.Groups) != 1 || r.Groups[0].Key != "7xq2mz9kw4trb.com" {
+		t.Fatalf("domain: %+v", r.Groups)
+	}
+	r = report(t, s, "kind=nxdomain&group=domain&group_key=examplefiber.net.id")
+	if len(r.Top) != 2 || r.Top[0].Name != "wpad.home-gw.examplefiber.net.id" || r.Top[0].Rank != 1 || r.Top[1].Rank != 2 || math.Abs(r.Top[0].Share-0.1) > 1e-9 {
+		t.Fatalf("group_key: %+v", r.Top)
+	}
+	r = report(t, s, "kind=nxdomain&group=pattern&group_key=random&node_id="+b)
+	if len(r.Top) != 1 || r.Top[0].Count != 5 || r.Itemised != 5 {
+		t.Fatalf("node b random: %+v", r)
+	}
+
+	rec := get(s, s.csv, "/api/v1/analytics.csv?kind=nxdomain&group=pattern")
+	recs, err := csv.NewReader(rec.Body).ReadAll()
+	if err != nil || strings.Join(recs[0], ",") != "group,names,count,share,approximate,examples" || recs[1][0] != "random" ||
+		recs[1][5] != "7xq2mz9kw4trb.com k4ghx72mzr9wq.dev" || !strings.Contains(rec.Header().Get("Content-Disposition"), "analytics-nxdomain-by-pattern-") {
+		t.Fatalf("groups csv: %v %q %s", err, recs, rec.Header().Get("Content-Disposition"))
+	}
+	rec = get(s, s.csv, "/api/v1/analytics.csv?kind=nxdomain&group=pattern&group_key=random")
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "analytics-nxdomain-pattern-random-") || !strings.Contains(rec.Body.String(), "1,7xq2mz9kw4trb.com,25,") {
+		t.Fatalf("group names csv: %s\n%s", cd, rec.Body)
+	}
+
+	for _, q := range []string{"group=domain", "kind=servfail&group=pattern", "kind=nxdomain&group=x", "kind=nxdomain&group_key=random"} {
+		if rec := get(s, s.report, "/api/v1/analytics?"+q); rec.Code != 400 {
+			t.Errorf("%s: want 400, got %d", q, rec.Code)
+		}
+	}
+	if r = report(t, s, "kind=servfail&group=domain"); len(r.Groups) != 0 || r.Itemised != 0 {
+		t.Fatalf("servfail groups: %+v", r)
+	}
+}
+
+func TestNameReport(t *testing.T) {
+	s, _, a, b := setup(t)
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	post(t, s, a, batch(today, 1))
+	post(t, s, a, batch(yesterday, 1))
+	post(t, s, b, batch(today, 1))
+
+	rec := get(s, s.name, "/api/v1/analytics/name?name=WWW.Example.com.")
+	var r api.AnalyticsNameReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil || rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if r.Name != "www.example.com" || r.Kind != "queried" || r.Total != 180 || len(r.ByDay) != 7 ||
+		r.ByDay[6].Count != 120 || r.ByDay[5].Count != 60 || r.ByDay[0].Count != 0 || r.Approximate {
+		t.Fatalf("name: %+v", r)
+	}
+	if len(r.ByNode) != 2 || r.ByNode[0].Name != "a" || r.ByNode[0].Count != 120 || r.ByNode[1].Count != 60 {
+		t.Fatalf("by_node: %+v", r.ByNode)
+	}
+	rec = get(s, s.name, "/api/v1/analytics/name?name=b.example.net&node_id="+b)
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil || r.Total != 30 || !r.Approximate || len(r.ByNode) != 1 {
+		t.Fatalf("approximate, node b: %+v", r)
+	}
+	for _, q := range []string{"", "name=x&kind=clients", "name=x&node_id=nope", "name=" + strings.Repeat("a", 256)} {
+		if rec := get(s, s.name, "/api/v1/analytics/name?"+q); rec.Code != 400 {
+			t.Errorf("%s: want 400, got %d", q, rec.Code)
+		}
+	}
+}

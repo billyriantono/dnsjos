@@ -210,6 +210,7 @@ func TestLiveBlocking(t *testing.T) {
 	}
 	query("blocked.example.", dns.TypeA)
 	query("blocked.example.", dns.TypeMX)
+	query(".", dns.TypeNS) // the agent's health probe: answered, but not counted by analytics
 
 	req, _ := http.NewRequest("GET", "http://"+web+"/metrics", nil)
 	req.Header.Set("X-API-Key", testRT.WebAPIKey)

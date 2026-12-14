@@ -1346,7 +1346,10 @@ Types live in `internal/shared/api/analytics.go`.
   `stream_addr` (separate from the blocked stream on :6000) with `DnstapLogResponseAction`
   on every response AND `addCacheHitResponseAction` (cache hits count too), guarded by
   `ProbaRule(1 / sample_rate)` when `sample_rate > 1` (default 1 = every query).
-  Counts are multiplied back by `sample_rate` in the agent.
+  Counts are multiplied back by `sample_rate` in the agent. The agent's own health probe
+  (`. NS` to 127.0.0.1 every heartbeat, `collect.Probe`) is excluded with
+  `NotRule(AndRule{QNameRule("."), QTypeRule(DNSQType.NS)})`: clients do not send root
+  priming queries to a forwarder, so nothing real is lost.
 * **Agent aggregation** (bounded memory): per local day, Space-Saving top-K sketches
   (K = `top_k`) for the kinds (`api.AnalyticsKinds`):
   `queried` (raw qname), `queried_grouped` (registered domain via
@@ -1372,7 +1375,6 @@ Types live in `internal/shared/api/analytics.go`.
     (count, error) changed since last sent are sent, plus `evicted[kind]` = names sent
     earlier in this epoch that have since left the sketch. `evicted` is rejected in delta mode.
 * **Panel storage** (`migrations/0004_analytics`, `0005`): `analytics_daily_totals(day, node_id,
-* **Panel storage** (`migrations/0004_analytics`): `analytics_daily_totals(day, node_id,
   total, by_qtype jsonb, by_rcode jsonb, sampled, pk(day,node_id))` (upsert-add; jsonb maps
   summed per key; `sampled` ORed from `sample_rate > 1`) and `analytics_top_daily(day,
   node_id, kind, name, count, error, epoch, base, base_error, pk(day,node_id,kind,name))`,
@@ -1393,11 +1395,39 @@ Types live in `internal/shared/api/analytics.go`.
   approximate}` summed over the selected nodes, where `share` = count / `total` for
   `queried*` and count / `by_rcode["NXDOMAIN"|"SERVFAIL"]` for `nxdomain`/`servfail`,
   and `approximate` is true when any contributing day was sampled or has `error > 0`.
-  `.csv` export (kind + range in the filename). Viewer.
-* **UI**: new page **Analytics** (`/analytics`, `useAnalytics`): date presets, node filter, kind tabs
-  (Top domains [Raw | Grouped toggle], NXDOMAIN, SERVFAIL), top table with share bars,
-  qtype/rcode breakdown charts, daily volume chart, CSV export. Node detail gets a
-  compact "Top domains today" card. Counts from sampled nodes are marked approximate.
+  Also: `by_day[].by_rcode` and `.blocked` (blocked_daily, as on Reports); `by_node[]` =
+  `{node_id, name, total, by_rcode, by_day[] (aligned with by_day), days}` (days = days the
+  node reported, so the UI can warn about gaps); `blocked`; `cache_hits`/`cache_misses`
+  (metrics_minutely, so 0 past `metrics_retention_days`); `events[]` = audited changes
+  that can move the numbers (config publish, upgrades, node enroll/delete/commands,
+  blocklist sources and RPZ zones, recursors) from the range, `{at, action, label,
+  node_id?}`, at most 200; with `node_id` only the ones touching that node or the fleet.
+  `group=domain|pattern` (kind `nxdomain`/`servfail`; `pattern` with `nxdomain` only)
+  fills `groups[]` = `{key, names, count, share, examples (top 3), approximate}`, largest
+  first and cut to `limit`, `groups_total` and `itemised` (sum of every stored name: the
+  rest of the rcode total is names past each node's trimmed daily list). Domain groups use
+  EffectiveTLDPlusOne; patterns (`api.AnalyticsPatterns`, checked in order) are `reverse`
+  (in-addr/ip6.arpa), `service` (a label starting with `_`), `local` (single label,
+  home.arpa, or a TLD the public suffix list does not know), `random` (the registered
+  label looks machine-made: DGA-like, `internal/panel/analytics/patterns.go`), `other`.
+  Grouping classifies every stored name per request. `group_key` (with `group`) narrows
+  `top` to that group's names. `.csv` export (kind + range in the filename; a groups CSV
+  with `group` and no `group_key`). `GET /api/v1/analytics/name?name=&kind=&from=&to=&node_id=`
+  → `api.AnalyticsNameReport` (one name's `by_day`, zeros included, and `by_node`).
+  Viewer.
+* **UI**: page **Analytics** (`/analytics`, `useAnalytics`): date presets, node filter,
+  "Compare with previous period" (on unless `cmp=0`: the same number of days before
+  `from`); a warning when a node missed days in either period; stat cards for queries,
+  daily average (full days only, today shown as "so far"), NXDOMAIN %, SERVFAIL %,
+  blocked and cache hit, with trends (counts per full day, ratios in points); answers
+  per day stacked NOERROR / NXDOMAIN / other with today faded, the previous period as a
+  dashed line and numbered event markers listed below; hourly bars from node counters
+  for ranges of up to 2 days within the counters' retention; a table view of the chart;
+  a nodes table (share, NX %, SF %, days, sparkline; click filters); kind tabs with
+  "Group by" (each name / registered domain, plus pattern for NXDOMAIN) and drill-down
+  into a group; clicking a name opens its daily trend and node split; qtype/rcode
+  breakdowns; CSV export. Node detail gets a compact "Top domains today" card. Counts
+  from sampled nodes are marked approximate.
 
 ## 20. Recursors — managed upstream resolvers
 
