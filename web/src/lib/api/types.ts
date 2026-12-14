@@ -1239,3 +1239,46 @@ export interface RecursorMetricSeries {
   step_s: number
   points: RecursorMetricSample[]
 }
+
+// ─── alerts (SPEC §21) ──────────────────────────────────────────────────────
+
+export interface Alert {
+  id: number
+  rule: string
+  /** node/recursor/RPZ upstream id, build id or profile id; "" = fleet-wide */
+  subject: string
+  severity: 'warning' | 'critical'
+  summary: string
+  /** pending: seen, not announced yet (still within its hold time) */
+  state: 'pending' | 'firing' | 'resolved'
+  /** panel path, e.g. /nodes/<id> */
+  link: string
+  started_at: string
+  last_seen_at: string
+  resolved_at: string | null
+}
+
+/** Secrets are write-only: only whether they are set comes back. */
+export interface AlertChannels {
+  enabled: boolean
+  telegram_chat_id: string
+  has_telegram_token: boolean
+  has_webhook: boolean
+  webhook_host: string
+  last_sent_at: string | null
+  last_error: string
+}
+
+/** Omitted keeps a field; "" removes it. */
+export interface AlertChannelsUpdate {
+  enabled?: boolean
+  telegram_bot_token?: string
+  telegram_chat_id?: string
+  webhook_url?: string
+}
+
+export interface AlertTestResult {
+  channel: 'telegram' | 'webhook'
+  ok: boolean
+  error?: string
+}

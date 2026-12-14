@@ -1,13 +1,17 @@
 import { Link } from 'react-router'
-import { LuActivity, LuDatabaseZap, LuServer, LuShieldAlert, LuShieldBan, LuListChecks } from 'react-icons/lu'
+import { LuActivity, LuCircleCheck, LuDatabaseZap, LuOctagonAlert, LuServer, LuShieldAlert, LuShieldBan, LuListChecks, LuTriangleAlert } from 'react-icons/lu'
 
 import { PageHeader } from '@/components/PageHeader'
 import { StatCard } from '@/components/StatCard'
 import { MetricChart } from '@/components/nodes/MetricChart'
 import { toRows } from '@/components/nodes/metrics'
 import { NodesTable } from '@/components/nodes/NodesTable'
+import { TimeAgo } from '@/components/TimeAgo'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { useFleetMetrics, useNodes, useOverview } from '@/lib/api/client'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { useAlerts, useFleetMetrics, useNodes, useOverview } from '@/lib/api/client'
+import type { Alert } from '@/lib/api/types'
 import { fmtAgo, fmtCompact, fmtNumber, fmtPercent, fmtQps, shortSha } from '@/lib/format'
 
 export default function OverviewPage() {
@@ -23,6 +27,7 @@ export default function OverviewPage() {
     <>
       <PageHeader title="Overview" description="Fleet health at a glance." />
       {ov.error && <p className="text-sm text-destructive">Could not load the overview: {ov.error.message}</p>}
+      <NeedsAttention />
       <div className="stagger grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
           title="Nodes online"
@@ -66,5 +71,58 @@ export default function OverviewPage() {
         <NodesTable rows={nodes.data?.items} loading={nodes.isPending} error={nodes.error} compact />
       </div>
     </>
+  )
+}
+
+const ALERT_ICON = {
+  critical: { icon: LuOctagonAlert, className: 'text-destructive', label: 'Critical' },
+  warning: { icon: LuTriangleAlert, className: 'text-warning', label: 'Warning' },
+  resolved: { icon: LuCircleCheck, className: 'text-success', label: 'Resolved' },
+}
+
+/** Open alerts, critical first, then those resolved in the last 24 hours. Hidden when there are none. */
+function NeedsAttention() {
+  const { data } = useAlerts()
+  const items = data?.items ?? []
+  if (!items.length) return null
+  const open = items.filter((a) => a.state !== 'resolved').length
+  return (
+    <Card className="gap-3 py-4">
+      <CardHeader className="px-4">
+        <CardTitle className="flex items-center gap-2 text-sm">
+          Needs attention
+          {open > 0 && <Badge variant="secondary">{open} open</Badge>}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="px-4">
+        <ul className="divide-y">
+          {items.map((a) => (
+            <AlertRow key={a.id} a={a} />
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  )
+}
+
+function AlertRow({ a }: { a: Alert }) {
+  const resolved = a.state === 'resolved'
+  const look = ALERT_ICON[resolved ? 'resolved' : a.severity]
+  return (
+    <li className={`flex items-start gap-2.5 py-2 text-sm ${resolved ? 'text-muted-foreground' : ''}`}>
+      <look.icon className={`mt-0.5 size-4 shrink-0 ${look.className}`} role="img" aria-label={look.label} />
+      <Link to={a.link} className="min-w-0 flex-1 hover:underline">
+        {a.summary}
+      </Link>
+      <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+        {a.state === 'pending' && (
+          <Badge variant="outline" title="Seen, not announced yet: it may clear by itself">
+            pending
+          </Badge>
+        )}
+        {resolved ? 'resolved ' : 'started '}
+        <TimeAgo date={a.resolved_at ?? a.started_at} />
+      </span>
+    </li>
   )
 }

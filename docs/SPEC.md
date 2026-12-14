@@ -165,6 +165,10 @@ The full initial schema is `migrations/0001_init.up.sql`. Summary:
 * `api_tokens(id uuid, name, token_hash bytea unique (sha256), prefix (first 8 chars),
   created_by → users (set null), created_at, last_used_at, expires_at null, revoked_at null)`
   — `0007`: read-only API tokens (§10).
+* `alerts(id bigserial, rule, subject, severity 'warning'|'critical', summary, started_at,
+  last_seen_at, resolved_at null, notified_at null, resolved_notified_at null)` — `0019`: one
+  row per alert episode; unique open row per `(rule, subject)`; resolved rows kept 90 days
+  (§21). Alert channels live in `settings` key `alert_channels`, outside `Settings` (§21).
 
 ---
 
@@ -1067,6 +1071,8 @@ Every body/response type below lives in `internal/shared/api` and is mirrored 1:
 | `GET /api/v1/users` · `POST` · `PATCH /users/{id}` · `DELETE /users/{id}` | admin only: `List[User]` · `UserCreate` → 201 `User` · `UserPatch` → `User` · 204 |
 | `GET /api/v1/audit?limit&before` | admin only: `List[AuditEntry]`, newest first, `before` = audit id cursor |
 | `GET /api/v1/api-tokens` · `POST` · `DELETE /api-tokens/{id}` | admin only: `List[APIToken{id,name,prefix,created_by_email,created_at,last_used_at,expires_at,revoked}]` (newest first, incl. revoked; never the secret) · `APITokenCreate{name,expires_in_days?}` (name 1..100 bytes, days 0..3650, 0/omitted = never; 400 otherwise) → 201 `APITokenCreated` (the entry plus `token`, returned only here) · revoke → 204 (404 unknown or already revoked). Audited as `api_token.create` / `api_token.revoke` |
+| `GET /api/v1/alerts` | viewer: `List[Alert{id,rule,subject,severity,summary,state,link,started_at,last_seen_at,resolved_at}]` — open alerts (critical first, newest first) then those resolved in the last 24 h; at most 200 (§21) |
+| `GET/PUT /api/v1/alerts/channels` · `POST /api/v1/alerts/test` | admin: `AlertChannels{enabled,telegram_chat_id,has_telegram_token,has_webhook,webhook_host,last_sent_at,last_error}` (secrets never returned) · `AlertChannelsUpdate{enabled?,telegram_bot_token?,telegram_chat_id?,webhook_url?}` (omitted = keep, `""` = remove; 400 for a malformed token/chat ID/URL, only one of token and chat ID, or `enabled` without a channel); audited as `alerts.channels.update` without secrets · test → `[]AlertTestResult{channel,ok,error?}` (400 when no channel is set) |
 | `GET/PUT /api/v1/settings` | `Settings` · PUT decodes over current values (partial body ok) → `Settings`; `blocklist_download_segments` 1..16 (§7.1), other ranges as in the UI; 400 otherwise |
 | `GET /healthz` · `GET /readyz` (DB ping) | health |
 | `GET /api/v1/branding` | public: `Branding{name, tagline, assets}` — `assets` has every `api.BrandingAssets` key (`login_logo`, `navbar_light`, `navbar_dark`, `login_bg`, `login_bg_mobile`, `cloud`, `favicon_ico`, `icon_192`, `icon_512`, `apple_touch`), each `/branding/<file>?v=<mtime>` or `null` when the file is absent (§15) |
@@ -1083,7 +1089,8 @@ Every mutating admin action writes `audit_log`.
 Pages (sidebar layout, dark/light, responsive):
 
 1. **Login**.
-2. **Overview**: KPI cards (nodes online/total, fleet qps, cache hit, blocked 24 h,
+2. **Overview**: *Needs attention* (open alerts and those resolved in the last 24 h, §21;
+   hidden when empty), KPI cards (nodes online/total, fleet qps, cache hit, blocked 24 h,
    offenders now, blocklist build age), qps chart (all nodes stacked, 6 h), node table.
 3. **Nodes** list: status badge, qps, cache hit, p50 latency, versions, config/blocklist
    in-sync badges, last seen. **Add node** dialog → creates enrollment token, shows the
@@ -1100,7 +1107,7 @@ Pages (sidebar layout, dark/light, responsive):
 7. **Reports**: date range + node filter; totals, per-node, monthly chart, top domains
    table; CSV export buttons (for the yearly Ministry report).
 8. **Offenders**: active + recent, filter by node.
-9. **Users**, **Audit log**, **Settings**.
+9. **Users**, **Audit log**, **Settings** (admins also get *Alerts*, §21, and *API tokens*).
 
 UX rules: TanStack Query with 10 s refetch on live views; optimistic toasts (sonner);
 skeleton loaders; all tables sortable; react-icons (Lucide set `react-icons/lu`).
@@ -1485,3 +1492,52 @@ panel installs, configures and monitors it; `dnsjos-agent` runs on it in **recur
   traffic charts (QPS, cache hit, latency, SERVFAIL %, outgoing), network and host cards,
   "used by" with an ECS-mismatch warning, Settings and Actions tabs. The profile upstreams
   editor has **Add recursor**, which adds `<public IP>:53` with the recursor's ECS setting.
+
+---
+
+## 21. Alerts
+
+The panel job `alerts` runs every minute (`internal/panel/alerts`). It evaluates the rules
+below, keeps one `alerts` row per episode and notifies Telegram and/or a webhook when an
+alert starts and when it ends. Each run is one transaction holding
+`pg_try_advisory_xact_lock(hashtext('dnsjos.alerts'))`, so a second panel instance skips
+the run instead of sending twice.
+
+| Rule | Subject | Severity | Fires when | Announced after |
+|---|---|---|---|---|
+| `node_offline` / `recursor_offline` | node / recursor id | critical | status `offline` (§8, §20) | 2 min |
+| `node_degraded` / `recursor_degraded` | node / recursor id | warning | status `degraded`; summary carries `last_error` | 5 min |
+| `build_failed` | profile id, `""` = global | critical | the newest finished build (`ok`/`failed`) of a scope failed | at once |
+| `build_stuck` | build id | warning | a build `running` for over 1 h | at once |
+| `rpz_sync` | RPZ upstream id | warning | `last_error` set on an upstream whose source is enabled | 20 min |
+| `blocked_drop` | `""` | critical | blocked answers yesterday < 50 % of the median of the 7 days before (median ≥ 1,000/day, ≥ 4 days of data). "Today" is the newest analytics day | at once |
+| `traffic_drop` | node id | warning | an online node's last hour < 50 % of the usual (same hour 1 day and 7 days ago, per-minute rate, usual ≥ 600/h) | 10 min |
+| `nxdomain_high` | node id | warning | NXDOMAIN ≥ 25 % of the last hour's queries, or ≥ 15 points above the usual share (≥ 600 queries/h) | 10 min |
+| `servfail_high` | node id | warning | SERVFAIL ≥ 5 % of the last hour's queries (≥ 600 queries/h) | 10 min |
+
+Node rules need ≥ 45 minutes of metrics in the last hour (a node that missed most of it is
+the offline rule's business). Once open, an alert is held at a lower threshold (blocked
+60 %, traffic 60 %, NXDOMAIN 20 % / 10 points, SERVFAIL 3 %) so a value hovering at the
+line does not flap.
+
+**Lifecycle.** A finding upserts the open row for `(rule, subject)` (`last_seen_at`, summary
+and severity refreshed). State: *pending* while `last_seen_at − started_at` is under the
+rule's announce delay, then *firing*; *resolved* once the finding has been absent for
+5 minutes. Firing alerts are announced once (`notified_at`); a resolved alert that was
+announced gets one "✅ Resolved after …" message (`resolved_notified_at`); one that never
+fired resolves silently. Sending stops at the first failure and resumes on the next run, so
+nothing is lost while a channel is down. Alerts are evaluated and listed even when
+notifications are off.
+
+**Channels** (`settings` key `alert_channels`, not part of `GET /settings`, which viewers and
+API tokens read): `enabled`, Telegram bot token + chat ID (both or neither), webhook URL.
+Telegram gets `sendMessage` with `🔴`/`🟠` + summary + panel link. The webhook gets
+`POST` JSON `{text, content, status: firing|resolved|test, alert}` — `text` suits Slack,
+Mattermost and Google Chat, `content` Discord. 10 s timeout per request; the environment
+proxy is honoured. Secrets are write-only: the API returns `has_*` flags and the webhook
+host only, the audit entry has no secrets, and delivery errors drop the request URL (it
+carries the token).
+
+**UI.** Overview → *Needs attention*; Settings → *Alerts* (admin): enable switch, Telegram,
+webhook, **Send test** with a per-channel result, last alert sent / last delivery error since
+the panel started.

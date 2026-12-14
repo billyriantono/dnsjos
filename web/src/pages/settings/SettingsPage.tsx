@@ -16,6 +16,7 @@ import type { Settings } from '@/lib/api/types'
 import { fmtDuration } from '@/lib/format'
 import { SETTINGS_BOUNDS } from '@/lib/settingsBounds'
 
+import { AlertChannelsCard } from './Alerts'
 import { APITokensCard } from './APITokens'
 
 type NumKey = Exclude<keyof Settings, 'public_url'>
@@ -91,7 +92,8 @@ export default function SettingsPage() {
         <Skeleton className="h-96 w-full" />
       )}
       <RequireAdmin>
-        <div className="mt-4">
+        <div className="mt-4 space-y-4">
+          <AlertChannelsCard />
           <APITokensCard />
         </div>
       </RequireAdmin>

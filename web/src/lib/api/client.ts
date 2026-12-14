@@ -1,5 +1,9 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import type {
+  Alert,
+  AlertChannels,
+  AlertChannelsUpdate,
+  AlertTestResult,
   AnalyticsKind,
   AnalyticsNameReport,
   AnalyticsQuery,
@@ -265,6 +269,12 @@ export const api = {
   audit: {
     list: (q: AuditQuery = {}) => get<List<AuditEntry>>(`${V1}/audit${qs({ ...q })}`),
   },
+  alerts: {
+    list: () => get<List<Alert>>(`${V1}/alerts`),
+    channels: () => get<AlertChannels>(`${V1}/alerts/channels`),
+    updateChannels: (c: AlertChannelsUpdate) => put<AlertChannels>(`${V1}/alerts/channels`, c),
+    test: () => post<AlertTestResult[]>(`${V1}/alerts/test`),
+  },
   settings: {
     get: () => get<Settings>(`${V1}/settings`),
     update: (s: Partial<Settings>) => put<Settings>(`${V1}/settings`, s),
@@ -335,6 +345,8 @@ export const qk = {
   apiTokens: ['api-tokens'] as const,
   audit: (q: AuditQuery) => ['audit', q] as const,
   settings: ['settings'] as const,
+  alerts: ['alerts'] as const,
+  alertChannels: ['alerts', 'channels'] as const,
 }
 
 const LIVE = 10_000
@@ -449,6 +461,8 @@ export const useAPITokens = () => useQuery({ queryKey: qk.apiTokens, queryFn: ap
 export const useUsers = (enabled = true) => useQuery({ queryKey: qk.users, queryFn: api.users.list, enabled })
 export const useAudit = (q: AuditQuery = {}) => useQuery({ queryKey: qk.audit(q), queryFn: () => api.audit.list(q) })
 export const useSettings = () => useQuery({ queryKey: qk.settings, queryFn: api.settings.get })
+export const useAlerts = () => useQuery({ queryKey: qk.alerts, queryFn: api.alerts.list, refetchInterval: LIVE })
+export const useAlertChannels = () => useQuery({ queryKey: qk.alertChannels, queryFn: api.alerts.channels })
 
 /** useMutation that invalidates the given query-key prefixes on success. */
 function useMut<A, R>(fn: (a: A) => Promise<R>, invalidate: (a: A) => QueryKey[]) {
@@ -570,3 +584,6 @@ export const useUpgradeAction = () =>
   )
 
 export const useUpdateSettings = () => useMut(api.settings.update, () => [qk.settings])
+export const useUpdateAlertChannels = () => useMut(api.alerts.updateChannels, () => [qk.alertChannels])
+// A test send updates last_sent_at / last_error.
+export const useTestAlerts = () => useMut<void, AlertTestResult[]>(api.alerts.test, () => [qk.alertChannels])

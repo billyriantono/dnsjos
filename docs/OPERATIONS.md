@@ -220,6 +220,28 @@ Dashboards and scripts read panel data with an API token instead of a user login
 4. Rotate by creating a new token, switching the tool over, then revoking the old one (the
    list shows *Last used*, updated at most once a minute). Create and revoke are audited.
 
+## Alerts (Telegram / webhook)
+
+The panel checks nodes, recursors, builds, RPZ transfers and traffic every minute and lists
+open alerts on the Overview (SPEC §21). To get messages:
+
+1. **Telegram**: talk to @BotFather → `/newbot`, copy the token (`123456789:AA…`). Add the bot
+   to the NOC group (or make it an admin of a channel). Send any message in the group,
+   then open `https://api.telegram.org/bot<token>/getUpdates` and take `chat.id` (groups
+   start with `-100`). A public channel can use `@channelname` instead.
+2. **Webhook** (Slack, Mattermost, Discord, Google Chat, or your own receiver): create an
+   incoming webhook and copy its URL. The body has `text` and `content`, so these work
+   without a template.
+3. Settings → **Alerts** (admin): paste the token and chat ID and/or the webhook URL, turn on
+   **Send notifications**, **Save**, then **Send test**. Each channel reports *sent* or its
+   error (a wrong chat ID shows Telegram's own message, e.g. `chat not found`).
+4. Secrets are never shown again; type a new value to replace one or use *remove*. The
+   panel must reach `api.telegram.org:443` / the webhook host (it honours `HTTPS_PROXY`).
+
+A node that goes offline is announced after 2 minutes; most other rules wait 5–20 minutes so
+an apply restart or a single failed transfer stays quiet. Every alert sends one message
+when it starts and one when it clears.
+
 ## Files on a node
 
 | Path | What |
