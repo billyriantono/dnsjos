@@ -1285,3 +1285,44 @@ export interface AlertTestResult {
   ok: boolean
   error?: string
 }
+
+// ─── database backups (SPEC §22) ────────────────────────────────────────────
+
+export interface Backup {
+  id: number
+  started_at: string
+  finished_at: string | null
+  status: 'running' | 'ok' | 'failed'
+  trigger: 'schedule' | 'manual'
+  object_key: string
+  size_bytes: number
+  /** of the encrypted object */
+  sha256: string
+  error: string
+}
+
+/** The R2 secret is write-only. */
+export interface BackupSettings {
+  enabled: boolean
+  /** HH:MM in `timezone` */
+  time: string
+  timezone: string
+  r2_account_id: string
+  r2_bucket: string
+  r2_access_key_id: string
+  has_r2_secret: boolean
+  /** DNSJOS_BACKUP_PASSPHRASE: usable, unset, or under 16 characters */
+  passphrase: 'ok' | 'missing' | 'short'
+  next_run_at: string | null
+}
+
+/** Omitted keeps a field; "" removes the secret. */
+export interface BackupSettingsUpdate {
+  enabled?: boolean
+  time?: string
+  timezone?: string
+  r2_account_id?: string
+  r2_bucket?: string
+  r2_access_key_id?: string
+  r2_secret_access_key?: string
+}

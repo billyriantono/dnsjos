@@ -255,6 +255,54 @@ client addresses, turn off **Settings → Client tracking**: nodes stop on their
 and the stored client data is deleted. Needs agents from this release; older agents send
 no client data.
 
+## Database backups (Cloudflare R2)
+
+The panel can back up its database every day to an R2 bucket, encrypted (SPEC §22). The
+database holds the nodes, profiles, users, audit log and the blocked-query history the
+yearly report is built from.
+
+**Set up**
+
+1. Cloudflare dashboard → R2: create a private bucket (e.g. `dnsjos-backups`). Under the
+   bucket's *Settings → Object lifecycle rules*, add a rule that deletes objects after, for
+   example, 90 days. About 27 MB a day fits in R2's free 10 GB.
+2. R2 → *Manage API tokens* → create a token with **Object Read & Write**, limited to that
+   bucket. Copy the Access Key ID and the Secret Access Key (shown once) and note your
+   account ID.
+3. On the panel host, create a passphrase and add it to the panel environment:
+
+   ```sh
+   openssl rand -base64 32        # copy the output into your password manager first
+   sudoedit /etc/dnsjos/dnsjos.env    # DNSJOS_BACKUP_PASSPHRASE=<that output>
+   sudo systemctl restart dnsjos
+   ```
+
+   Without the passphrase the backups cannot be opened: keep it somewhere other than this
+   server.
+4. Settings → **Database backups** (admin): pick the time and timezone, fill in the account
+   ID, bucket and keys, turn on **Back up every day** and **Save**. The first backup runs
+   within a minute; **Back up now** starts one at any time. Each attempt is listed with its
+   size or error, and a failure raises the `backup_failed` alert.
+
+**Restore** (on a rebuilt host: install the panel and Postgres first, then):
+
+```sh
+sudo apt install age
+# Download dnsjos/YYYY/MM/dnsjos-<time>-<version>.dump.age from the bucket
+# (R2 dashboard → bucket → object → Download, or any S3 tool).
+age -d -o dnsjos.dump dnsjos-<time>-<version>.dump.age     # asks for the passphrase
+sudo systemctl stop dnsjos
+sudo -u postgres dropdb --if-exists dnsjos
+sudo -u postgres createdb -O dnsjos dnsjos
+pg_restore --no-owner --exit-on-error --dbname="$DNSJOS_DATABASE_URL" dnsjos.dump
+sudo systemctl start dnsjos
+```
+
+Use the same panel version or a newer one: the panel applies newer migrations at start.
+Not in the backup: `/etc/dnsjos/dnsjos.env`, the branding directory, and blocklist
+artifacts (the next build recreates them). Nodes keep their tokens and reconnect by
+themselves.
+
 ## Files on a node
 
 | Path | What |

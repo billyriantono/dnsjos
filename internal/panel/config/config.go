@@ -24,6 +24,9 @@ type Config struct {
 
 	BootstrapAdminEmail    string
 	BootstrapAdminPassword string
+
+	// BackupPassphrase (DNSJOS_BACKUP_PASSPHRASE) encrypts database backups (SPEC §22).
+	BackupPassphrase string
 }
 
 func Load() (Config, error) {
@@ -36,6 +39,7 @@ func Load() (Config, error) {
 		BootstrapAdminPassword: os.Getenv("DNSJOS_BOOTSTRAP_ADMIN_PASSWORD"),
 		BrandName:              env("DNSJOS_BRAND_NAME", "DnsJos"),
 		BrandTagline:           os.Getenv("DNSJOS_BRAND_TAGLINE"),
+		BackupPassphrase:       os.Getenv("DNSJOS_BACKUP_PASSPHRASE"),
 	}
 	c.BrandDir = env("DNSJOS_BRAND_DIR", filepath.Join(c.DataDir, "branding"))
 	u, err := url.Parse(c.PublicURL)

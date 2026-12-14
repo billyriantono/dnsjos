@@ -25,6 +25,7 @@ const (
 	ruleTrafficDrop      = "traffic_drop"
 	ruleNXDomainHigh     = "nxdomain_high"
 	ruleServfailHigh     = "servfail_high"
+	ruleBackupFailed     = "backup_failed"
 )
 
 // holdFor is how long a condition must last before it is announced; brief blips (a
@@ -43,7 +44,8 @@ var holdFor = map[string]time.Duration{
 // Thresholds. An open alert is held at the lower "hold" value so a reading that wobbles
 // around the line does not fire and resolve over and over.
 const (
-	buildStuckAfter = time.Hour
+	buildStuckAfter  = time.Hour
+	backupStaleAfter = 26 * time.Hour // a daily backup, with slack
 
 	blockedDropFire, blockedDropHold = 0.5, 0.6 // yesterday below this share of the 7-day median
 	blockedMinDaily                  = 1000     // median blocked per day below this: too quiet to judge
@@ -68,7 +70,7 @@ type finding struct {
 func evaluate(ctx context.Context, q db.Querier, now time.Time, open map[key]bool) ([]finding, error) {
 	var out []finding
 	for _, r := range []func(context.Context, db.Querier, time.Time, map[key]bool) ([]finding, error){
-		hosts, builds, rpz, blocked, traffic,
+		hosts, builds, rpz, blocked, traffic, backups,
 	} {
 		fs, err := r(ctx, q, now, open)
 		if err != nil {
@@ -309,4 +311,29 @@ func clip(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// backups (SPEC §22), while scheduled backups are on: the latest attempt failed, or none
+// succeeded for over a day.
+func backups(ctx context.Context, q db.Querier, now time.Time, _ map[key]bool) ([]finding, error) {
+	var status, msg string
+	var lastOK *time.Time
+	err := q.QueryRow(ctx, `SELECT b.status, b.error, (SELECT max(started_at) FROM backups WHERE status = 'ok')
+		FROM backups b
+		WHERE b.status <> 'running' AND coalesce((SELECT (value->>'enabled')::boolean FROM settings WHERE key = 'backup'), false)
+		ORDER BY b.id DESC LIMIT 1`).Scan(&status, &msg, &lastOK)
+	if db.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	k := key{ruleBackupFailed, ""}
+	switch {
+	case status == "failed":
+		return []finding{{k, api.AlertCritical, "Database backup failed: " + clip(msg, 200)}}, nil
+	case lastOK != nil && now.Sub(*lastOK) > backupStaleAfter:
+		return []finding{{k, api.AlertCritical, fmt.Sprintf("No database backup for %s: check Settings → Database backups", duration(now.Sub(*lastOK)))}}, nil
+	}
+	return nil, nil
 }

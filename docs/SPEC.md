@@ -169,6 +169,10 @@ The full initial schema is `migrations/0001_init.up.sql`. Summary:
   last_seen_at, resolved_at null, notified_at null, resolved_notified_at null)` — `0019`: one
   row per alert episode; unique open row per `(rule, subject)`; resolved rows kept 90 days
   (§21). Alert channels live in `settings` key `alert_channels`, outside `Settings` (§21).
+* `backups(id bigserial, started_at, finished_at null, status 'running'|'ok'|'failed', trigger
+  'schedule'|'manual', object_key, size_bytes, sha256, error)` — `0020`: one row per backup
+  attempt (§22); a partial unique index allows one `running` row; rows kept 400 days. The
+  backup settings live in `settings` key `backup`, outside `Settings`.
 
 ---
 
@@ -1073,6 +1077,8 @@ Every body/response type below lives in `internal/shared/api` and is mirrored 1:
 | `GET /api/v1/api-tokens` · `POST` · `DELETE /api-tokens/{id}` | admin only: `List[APIToken{id,name,prefix,created_by_email,created_at,last_used_at,expires_at,revoked}]` (newest first, incl. revoked; never the secret) · `APITokenCreate{name,expires_in_days?}` (name 1..100 bytes, days 0..3650, 0/omitted = never; 400 otherwise) → 201 `APITokenCreated` (the entry plus `token`, returned only here) · revoke → 204 (404 unknown or already revoked). Audited as `api_token.create` / `api_token.revoke` |
 | `GET /api/v1/alerts` | viewer: `List[Alert{id,rule,subject,severity,summary,state,link,started_at,last_seen_at,resolved_at}]` — open alerts (critical first, newest first) then those resolved in the last 24 h; at most 200 (§21) |
 | `GET/PUT /api/v1/alerts/channels` · `POST /api/v1/alerts/test` | admin: `AlertChannels{enabled,telegram_chat_id,has_telegram_token,has_webhook,webhook_host,last_sent_at,last_error}` (secrets never returned) · `AlertChannelsUpdate{enabled?,telegram_bot_token?,telegram_chat_id?,webhook_url?}` (omitted = keep, `""` = remove; 400 for a malformed token/chat ID/URL, only one of token and chat ID, or `enabled` without a channel); audited as `alerts.channels.update` without secrets · test → `[]AlertTestResult{channel,ok,error?}` (400 when no channel is set) |
+| `GET /api/v1/backups` · `POST /api/v1/backups` | admin: `List[Backup{id,started_at,finished_at,status,trigger,object_key,size_bytes,sha256,error}]` (latest 30) · start a backup now → 202 `Backup` (`running`; 400 when the passphrase or R2 is not set up, 409 when one is running); audited as `backup.run` (§22) |
+| `GET/PUT /api/v1/backups/settings` | admin: `BackupSettings{enabled,time,timezone,r2_account_id,r2_bucket,r2_access_key_id,has_r2_secret,passphrase,next_run_at}` (`passphrase` = `ok`/`missing`/`short`; the secret is never returned) · `BackupSettingsUpdate{enabled?,time?,timezone?,r2_account_id?,r2_bucket?,r2_access_key_id?,r2_secret_access_key?}` (omitted = keep; 400 for a bad HH:MM, timezone, account ID, bucket or key, or `enabled` without a usable passphrase and full R2 settings); audited as `backup.settings.update` without the secret |
 | `GET/PUT /api/v1/settings` | `Settings` · PUT decodes over current values (partial body ok) → `Settings`; `blocklist_download_segments` 1..16 (§7.1), other ranges as in the UI; 400 otherwise. `analytics_client_tracking` true → false also deletes stored client rows (§19) |
 | `GET /healthz` · `GET /readyz` (DB ping) | health |
 | `GET /api/v1/branding` | public: `Branding{name, tagline, assets}` — `assets` has every `api.BrandingAssets` key (`login_logo`, `navbar_light`, `navbar_dark`, `login_bg`, `login_bg_mobile`, `cloud`, `favicon_ico`, `icon_192`, `icon_512`, `apple_touch`), each `/branding/<file>?v=<mtime>` or `null` when the file is absent (§15) |
@@ -1107,7 +1113,8 @@ Pages (sidebar layout, dark/light, responsive):
 7. **Reports**: date range + node filter; totals, per-node, monthly chart, top domains
    table; CSV export buttons (for the yearly Ministry report).
 8. **Offenders**: active + recent, filter by node.
-9. **Users**, **Audit log**, **Settings** (admins also get *Alerts*, §21, and *API tokens*).
+9. **Users**, **Audit log**, **Settings** (admins also get *Alerts*, §21, *Database backups*,
+   §22, and *API tokens*).
 
 UX rules: TanStack Query with 10 s refetch on live views; optimistic toasts (sonner);
 skeleton loaders; all tables sortable; react-icons (Lucide set `react-icons/lu`).
@@ -1210,6 +1217,7 @@ Never touches an existing `/etc/dnsdist` without backing it up first.
 | `DNSJOS_BRAND_NAME` | `DnsJos` (UI name; also the SPA `<title>`, set server-side) |
 | `DNSJOS_BRAND_TAGLINE` | empty |
 | `DNSJOS_BRAND_DIR` | `$DNSJOS_DATA_DIR/branding` — operator-provided images and optional `theme.css` (§10 `/branding/{file}`, `/brand-theme.css`); the repository ships none |
+| `DNSJOS_BACKUP_PASSPHRASE` | empty — encrypts database backups (§22); at least 16 characters, or no backup runs |
 
 ---
 
@@ -1528,6 +1536,7 @@ the run instead of sending twice.
 | `traffic_drop` | node id | warning | an online node's last hour < 50 % of the usual (same hour 1 day and 7 days ago, per-minute rate, usual ≥ 600/h) | 10 min |
 | `nxdomain_high` | node id | warning | NXDOMAIN ≥ 25 % of the last hour's queries, or ≥ 15 points above the usual share (≥ 600 queries/h) | 10 min |
 | `servfail_high` | node id | warning | SERVFAIL ≥ 5 % of the last hour's queries (≥ 600 queries/h) | 10 min |
+| `backup_failed` | `""` | critical | scheduled backups are on and the latest attempt failed, or none succeeded for 26 h (§22) | at once |
 
 Node rules need ≥ 45 minutes of metrics in the last hour (a node that missed most of it is
 the offline rule's business). Once open, an alert is held at a lower threshold (blocked
@@ -1555,3 +1564,37 @@ carries the token).
 **UI.** Overview → *Needs attention*; Settings → *Alerts* (admin): enable switch, Telegram,
 webhook, **Send test** with a per-channel result, last alert sent / last delivery error since
 the panel started.
+
+---
+
+## 22. Database backups
+
+The panel job `backup` checks every minute whether today's backup is due
+(`internal/panel/backup`). Settings (admin, `settings` key `backup`): `enabled`, a time
+`HH:MM` and an IANA timezone (default 02:00 Asia/Jakarta, so each ISP picks its quiet hour),
+and the R2 account ID, bucket, access key ID and secret access key.
+
+* **Due**: the latest scheduled time has passed, no backup succeeded since it, and no
+  attempt started in the last hour. So the first backup runs within a minute of turning
+  backups on, and a failed one is retried hourly until it succeeds or the next day's run.
+  The partial unique index on `backups` allows one running backup, across panel
+  instances too. Rows left `running` by a panel restart are marked failed at startup.
+* **Run**: `pg_dump --format=custom` of `DNSJOS_DATABASE_URL` (password passed as
+  `PGPASSWORD`, not on the command line), streamed through [age](https://age-encryption.org)
+  passphrase encryption (scrypt) with `DNSJOS_BACKUP_PASSPHRASE` into a temporary file under
+  `$DNSJOS_DATA_DIR/backup` (removed afterwards), then one S3 `PutObject` to
+  `https://<account>.r2.cloudflarestorage.com/<bucket>/dnsjos/YYYY/MM/dnsjos-<UTC time>-<panel version>.dump.age`,
+  signed with AWS Signature V4 (region `auto`) and carrying the SHA-256 of the encrypted file.
+  One hour timeout. Objects are capped at R2's 5 GiB single-upload limit.
+* **Passphrase**: backups are always encrypted. Without `DNSJOS_BACKUP_PASSPHRASE` (≥ 16
+  characters) backups cannot be enabled and none run; the UI says how to set it. It is not
+  stored in the database, so a backup never carries its own key.
+* **Retention**: the panel only writes. Old objects are removed by an R2 lifecycle rule on
+  the bucket, and the API token needs no delete permission. `backups` rows are kept 400 days.
+* **Alert**: `backup_failed` (§21).
+* **Restore**: download the object, `age -d`, `pg_restore --no-owner` into an empty database
+  (OPERATIONS.md). Not in the backup: the panel environment file (with the passphrase), the
+  branding directory and blocklist artifacts (rebuilt by the next build).
+* **UI**: Settings → *Database backups*: passphrase status, enable switch with the next run
+  in the chosen timezone, time, timezone, R2 fields (secret write-only), **Back up now**, and
+  the latest attempts with size, object key or error.

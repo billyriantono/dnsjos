@@ -20,6 +20,7 @@ import { SETTINGS_BOUNDS, type NumSettingKey } from '@/lib/settingsBounds'
 
 import { AlertChannelsCard } from './Alerts'
 import { APITokensCard } from './APITokens'
+import { BackupsCard } from './Backups'
 
 const sections: { title: string; description: string; fields: { key: NumSettingKey; label: string; unit: string; min: number; max: number; hint: (v: number) => string }[] }[] = [
   {
@@ -94,6 +95,7 @@ export default function SettingsPage() {
       <RequireAdmin>
         <div className="mt-4 space-y-4">
           <AlertChannelsCard />
+          <BackupsCard />
           <APITokensCard />
         </div>
       </RequireAdmin>
