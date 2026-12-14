@@ -198,6 +198,8 @@ func link(rule, subject string) string {
 		return "/analytics?range=today&node=" + subject
 	case ruleBlockedDrop:
 		return "/reports"
+	case ruleBackupFailed:
+		return "/settings"
 	}
 	return "/blocklist"
 }

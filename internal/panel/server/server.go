@@ -16,6 +16,7 @@ import (
 	"github.com/billyriantono/dnsjos/internal/panel/app"
 	"github.com/billyriantono/dnsjos/internal/panel/audit"
 	"github.com/billyriantono/dnsjos/internal/panel/auth"
+	"github.com/billyriantono/dnsjos/internal/panel/backup"
 	"github.com/billyriantono/dnsjos/internal/panel/blocklist"
 	"github.com/billyriantono/dnsjos/internal/panel/config"
 	"github.com/billyriantono/dnsjos/internal/panel/configs"
@@ -123,6 +124,7 @@ func Handler(d *app.Deps) http.Handler {
 	reports.Register(r, d)
 	analytics.Register(r, d)
 	alerts.Register(r, d)
+	backup.Register(r, d)
 	upgrades.Register(r, d, nodes.DesiredConfigVersion)
 	name := cmp.Or(d.Cfg.BrandName, "DnsJos")
 	registerBranding(r, brand{name, d.Cfg.BrandTagline, d.Cfg.BrandDir})

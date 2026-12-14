@@ -18,6 +18,7 @@ import { SETTINGS_BOUNDS } from '@/lib/settingsBounds'
 
 import { AlertChannelsCard } from './Alerts'
 import { APITokensCard } from './APITokens'
+import { BackupsCard } from './Backups'
 
 type NumKey = Exclude<keyof Settings, 'public_url'>
 
@@ -94,6 +95,7 @@ export default function SettingsPage() {
       <RequireAdmin>
         <div className="mt-4 space-y-4">
           <AlertChannelsCard />
+          <BackupsCard />
           <APITokensCard />
         </div>
       </RequireAdmin>
