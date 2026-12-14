@@ -10,19 +10,19 @@ import { PageHeader } from '@/components/PageHeader'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
 import { useSettings, useUpdateSettings } from '@/lib/api/client'
 import type { Settings } from '@/lib/api/types'
 import { fmtDuration } from '@/lib/format'
-import { SETTINGS_BOUNDS } from '@/lib/settingsBounds'
+import { SETTINGS_BOUNDS, type NumSettingKey } from '@/lib/settingsBounds'
 
 import { AlertChannelsCard } from './Alerts'
 import { APITokensCard } from './APITokens'
 import { BackupsCard } from './Backups'
 
-type NumKey = Exclude<keyof Settings, 'public_url'>
-
-const sections: { title: string; description: string; fields: { key: NumKey; label: string; unit: string; min: number; max: number; hint: (v: number) => string }[] }[] = [
+const sections: { title: string; description: string; fields: { key: NumSettingKey; label: string; unit: string; min: number; max: number; hint: (v: number) => string }[] }[] = [
   {
     title: 'Blocklist',
     description: 'How often and how the panel re-fetches sources and rebuilds the CDB.',
@@ -158,6 +158,29 @@ function SettingsForm({ initial }: { initial: Settings }) {
                 onChange={(e) => setS({ ...s, public_url: e.target.value })}
               />
             </Field>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Client tracking</CardTitle>
+            <CardDescription>Which client addresses get the most NXDOMAIN answers: the quickest way to find an infected device.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-2">
+            <div className="flex items-center gap-3">
+              <Switch
+                id="analytics_client_tracking"
+                checked={s.analytics_client_tracking}
+                onCheckedChange={(v) => setS({ ...s, analytics_client_tracking: v })}
+              />
+              <Label htmlFor="analytics_client_tracking">Count NXDOMAIN answers per client</Label>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {s.analytics_client_tracking
+                ? 'Top 100 addresses per node per day (IPv6 per /64), kept 30 days. Shown under Analytics → Clients.'
+                : initial.analytics_client_tracking
+                  ? 'Saving stops the count on every node and deletes the stored client data.'
+                  : 'Off: nodes do not record client addresses.'}
+            </p>
           </CardContent>
         </Card>
       </fieldset>

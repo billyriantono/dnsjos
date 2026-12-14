@@ -447,6 +447,9 @@ type Settings struct {
 	AgentHeartbeatIntervalS       int    `json:"agent_heartbeat_interval_s"`
 	PublicURL                     string `json:"public_url"`                  // empty = DNSJOS_PUBLIC_URL
 	BlocklistDownloadSegments     int    `json:"blocklist_download_segments"` // 1..16, 1 = single stream
+	// AnalyticsClientTracking: nodes count NXDOMAIN answers per client (SPEC §19). Off
+	// stops that on every node and deletes the stored client data.
+	AnalyticsClientTracking bool `json:"analytics_client_tracking"`
 }
 
 type Overview struct {

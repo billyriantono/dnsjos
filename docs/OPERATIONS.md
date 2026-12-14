@@ -242,6 +242,19 @@ A node that goes offline is announced after 2 minutes; most other rules wait 5�
 an apply restart or a single failed transfer stays quiet. Every alert sends one message
 when it starts and one when it clears.
 
+## Finding the device behind an NXDOMAIN flood
+
+An *NXDOMAIN high* alert links to **Analytics → Clients** for that node and today: client
+addresses ranked by NXDOMAIN answers. An infected device (DGA malware) or a broken app sits
+far above the rest. Click it for its trend per day and node, then check **Offenders**: the
+abuse limiter may already have flagged it. Behind CGNAT the address is the subscriber's
+NAT pool address, so match it with the time in the BNG/CGNAT logs.
+
+Each node keeps its top 100 clients a day (IPv6 per /64) for 30 days. To stop collecting
+client addresses, turn off **Settings → Client tracking**: nodes stop on their next poll
+and the stored client data is deleted. Needs agents from this release; older agents send
+no client data.
+
 ## Database backups (Cloudflare R2)
 
 The panel can back up its database every day to an R2 bucket, encrypted (SPEC §22). The

@@ -131,6 +131,16 @@ func (s *Settings) Int(key string, def int) int {
 	return n
 }
 
+// Bool returns a boolean setting, or def when missing or not a boolean.
+func (s *Settings) Bool(key string, def bool) bool {
+	v, ok := s.raw(key)
+	b, err := strconv.ParseBool(string(v))
+	if !ok || err != nil {
+		return def
+	}
+	return b
+}
+
 // String returns a string setting, or def when missing or empty.
 func (s *Settings) String(key, def string) string {
 	v, ok := s.raw(key)
@@ -155,5 +165,6 @@ func (s *Settings) Get() api.Settings {
 		AgentHeartbeatIntervalS:       s.Int("agent_heartbeat_interval_s", api.DefaultHeartbS),
 		PublicURL:                     s.String("public_url", ""),
 		BlocklistDownloadSegments:     s.Int("blocklist_download_segments", 8),
+		AnalyticsClientTracking:       s.Bool("analytics_client_tracking", true),
 	}
 }

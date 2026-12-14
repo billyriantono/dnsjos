@@ -40,9 +40,16 @@ const (
 	AnalyticsQueriedGrouped = "queried_grouped" // registered domain (eTLD+1), raw name when none
 	AnalyticsNXDomain       = "nxdomain"        // qname of NXDOMAIN answers
 	AnalyticsServfail       = "servfail"        // qname of SERVFAIL answers
+	// AnalyticsNXDomainClients counts NXDOMAIN answers per client: an IPv4 address or an
+	// IPv6 /64 ("2001:db8:1:2::/64"). Only while Settings.AnalyticsClientTracking is on.
+	AnalyticsNXDomainClients = "nxdomain_clients"
 )
 
-var AnalyticsKinds = []string{AnalyticsQueried, AnalyticsQueriedGrouped, AnalyticsNXDomain, AnalyticsServfail}
+var AnalyticsKinds = []string{AnalyticsQueried, AnalyticsQueriedGrouped, AnalyticsNXDomain, AnalyticsServfail, AnalyticsNXDomainClients}
+
+// AnalyticsClientTopK caps the agent's per-day client sketch: only the heaviest clients
+// are kept, and few addresses leave the node.
+const AnalyticsClientTopK = 100
 
 // AnalyticsMaxBody caps the POST /agent/v1/analytics request body.
 const AnalyticsMaxBody = 10 << 20

@@ -570,14 +570,14 @@ func (a *agent) analyticsLoop(ctx context.Context) {
 	stop := func() {}
 	defer func() { stop() }()
 	follow := func() {
-		an := api.Analytics{}
+		an, clients := api.Analytics{}, false
 		if c := a.config(); c != nil {
-			an = c.Spec.Analytics
+			an, clients = c.Spec.Analytics, c.ClientTracking
 		}
 		if !an.Enabled {
 			an = api.Analytics{}
 		}
-		a.an.Configure(an.SampleRate, an.TopK)
+		a.an.Configure(an.SampleRate, an.TopK, clients)
 		if an.StreamAddr == addr {
 			return
 		}

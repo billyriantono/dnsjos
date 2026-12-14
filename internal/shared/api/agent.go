@@ -46,6 +46,9 @@ type AgentConfig struct {
 	HeartbeatIntervalS int          `json:"heartbeat_interval_s"`
 	// AllowlistVersion is the ETag of GET /agent/v1/allowlist (SPEC §7.5).
 	AllowlistVersion string `json:"allowlist_version"`
+	// ClientTracking is Settings.AnalyticsClientTracking: count NXDOMAIN answers per client
+	// (SPEC §19). It is part of Version, so a change reaches every agent.
+	ClientTracking bool `json:"client_tracking"`
 }
 
 type BlocklistRef struct {

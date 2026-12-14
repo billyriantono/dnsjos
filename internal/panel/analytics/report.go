@@ -148,7 +148,7 @@ func (s *svc) build(r *http.Request, f filter) (api.AnalyticsReport, error) {
 
 	base := rep.Total
 	switch f.kind {
-	case api.AnalyticsNXDomain:
+	case api.AnalyticsNXDomain, api.AnalyticsNXDomainClients:
 		base = rep.ByRcode["NXDOMAIN"]
 	case api.AnalyticsServfail:
 		base = rep.ByRcode["SERVFAIL"]

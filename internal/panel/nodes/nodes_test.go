@@ -773,3 +773,37 @@ func TestDualStackReport(t *testing.T) {
 	}
 	e.call(404, "GET", "/api/v1/nodes/00000000-0000-0000-0000-000000000000/dualstack", "admin", nil, nil)
 }
+
+// Turning client tracking off reaches every agent: the config version changes and the
+// config says so; turning it back on restores the old version.
+func TestClientTrackingSetting(t *testing.T) {
+	e := setup(t)
+	er := e.enroll("ns1")
+	var cfg api.AgentConfig
+	e.call(200, "GET", "/agent/v1/config", er.NodeToken, nil, &cfg)
+	if cfg.Version != 1 || !cfg.ClientTracking {
+		t.Fatalf("default: v%d tracking %v", cfg.Version, cfg.ClientTracking)
+	}
+	set := func(on bool) {
+		e.run(`INSERT INTO settings (key, value) VALUES ('analytics_client_tracking', $1)
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, fmt.Sprint(on))
+		if err := e.d.Settings.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(false)
+	e.call(200, "GET", "/agent/v1/config", er.NodeToken, nil, &cfg, "If-None-Match", `"1"`)
+	if cfg.Version == 1 || cfg.ClientTracking {
+		t.Fatalf("off: v%d tracking %v", cfg.Version, cfg.ClientTracking)
+	}
+	var n api.Node
+	e.call(200, "GET", "/api/v1/nodes/"+er.NodeID, "admin", nil, &n)
+	if n.DesiredConfigVersion == nil || *n.DesiredConfigVersion != cfg.Version {
+		t.Fatalf("desired %v, config v%d", n.DesiredConfigVersion, cfg.Version)
+	}
+	set(true)
+	e.call(200, "GET", "/agent/v1/config", er.NodeToken, nil, &cfg, "If-None-Match", fmt.Sprintf(`"%d"`, cfg.Version))
+	if cfg.Version != 1 || !cfg.ClientTracking {
+		t.Fatalf("on again: v%d tracking %v", cfg.Version, cfg.ClientTracking)
+	}
+}

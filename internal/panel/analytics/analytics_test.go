@@ -520,3 +520,51 @@ func TestNameReport(t *testing.T) {
 		}
 	}
 }
+
+func TestClients(t *testing.T) {
+	s, pool, a, _ := setup(t)
+	ctx := context.Background()
+	today := time.Now().UTC().Format(time.DateOnly)
+	b := batch(today, 1)
+	b.Tops[api.AnalyticsNXDomainClients] = []api.AnalyticsTopItem{{Name: "100.65.255.230", Count: 15}, {Name: "2001:db8:1:2::/64", Count: 5}}
+	if rec := post(t, s, a, b); rec.Code != 204 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	r := report(t, s, "kind=nxdomain_clients&from="+today+"&to="+today)
+	if len(r.Top) != 2 || r.Top[0].Name != "100.65.255.230" || r.Top[0].Count != 15 || r.Top[0].Share != 0.75 {
+		t.Fatalf("top %+v", r.Top)
+	}
+	if rec := get(s, s.report, "/api/v1/analytics?kind=nxdomain_clients&group=domain"); rec.Code != 400 {
+		t.Fatalf("grouped clients: %d", rec.Code)
+	}
+
+	// Client rows go after 30 days, the other kinds stay.
+	old := time.Now().UTC().AddDate(0, 0, -31).Format(time.DateOnly)
+	if _, err := pool.Exec(ctx, `INSERT INTO analytics_top_daily (day, node_id, kind, name, count, error) VALUES
+		($1, $2, 'nxdomain_clients', '100.65.255.1', 9, 0), ($1, $2, 'nxdomain', 'old.example', 9, 0)`, old, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.retention(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var clients, names int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE kind = 'nxdomain_clients'), count(*) FILTER (WHERE kind = 'nxdomain')
+		FROM analytics_top_daily WHERE day = $1`, old).Scan(&clients, &names); err != nil || clients != 0 || names != 1 {
+		t.Fatalf("after retention: clients %d names %d %v", clients, names, err)
+	}
+
+	// Tracking off: batches from agents that have not noticed yet lose their client items.
+	if _, err := pool.Exec(ctx, "INSERT INTO settings (key, value) VALUES ('analytics_client_tracking', 'false')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.d.Settings.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.Day = time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	if rec := post(t, s, a, b); rec.Code != 204 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM analytics_top_daily WHERE kind = 'nxdomain_clients' AND day = $1", b.Day).Scan(&clients); err != nil || clients != 0 {
+		t.Fatalf("stored while off: %d %v", clients, err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +53,7 @@ func (a *Agg) Add(t time.Time, qname, qtype string) {
 }
 
 // Observe counts the question of m (a Serve callback).
-func (a *Agg) Observe(t time.Time, m *dns.Msg) {
+func (a *Agg) Observe(t time.Time, _ netip.Addr, m *dns.Msg) {
 	q := m.Question[0]
 	a.Add(t, strings.TrimSuffix(strings.ToLower(q.Name), "."), dns.TypeToString[q.Qtype])
 }
@@ -70,8 +71,9 @@ func (a *Agg) Take() []api.BlockedItem {
 	return out
 }
 
-// Observer receives every decoded message that has a question; it must not keep m.
-type Observer func(t time.Time, m *dns.Msg)
+// Observer receives every decoded message that has a question, with the client's address
+// (invalid when the frame has none); it must not keep m.
+type Observer func(t time.Time, client netip.Addr, m *dns.Msg)
 
 // Serve accepts framestream connections on l and passes every CLIENT_QUERY and
 // CLIENT_RESPONSE to obs until ctx is done.
@@ -144,7 +146,8 @@ func readConn(c net.Conn, obs Observer) error {
 		if !ok || msg.Unpack(wire) != nil || len(msg.Question) == 0 {
 			continue
 		}
-		obs(t, &msg)
+		client, _ := netip.AddrFromSlice(m.Message.QueryAddress)
+		obs(t, client.Unmap(), &msg)
 	}
 }
 

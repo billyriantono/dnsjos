@@ -35,7 +35,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { addDays, change, coverage, dayCount, perFullDay, previousRange, ratio, split } from '@/lib/analytics'
-import { api, useAnalytics } from '@/lib/api/client'
+import { api, useAnalytics, useSettings } from '@/lib/api/client'
 import type { AnalyticsGroup, AnalyticsKind, AnalyticsNode, AnalyticsQuery, AnalyticsTopEntry, MetricSeries, MetricsQuery } from '@/lib/api/types'
 import { fmtCompact, fmtDateTime, fmtNumber, fmtPercent } from '@/lib/format'
 
@@ -48,12 +48,13 @@ const PRESETS = {
 } satisfies Record<string, { label: string; range: (n: Date) => Date[] }>
 type Preset = keyof typeof PRESETS | 'custom'
 
-type View = 'queried' | 'nxdomain' | 'servfail'
+type View = 'queried' | 'nxdomain' | 'servfail' | 'nxdomain_clients'
 type Grouping = 'names' | 'domain' | 'pattern'
 const VIEWS: Record<View, { label: string; what: string; empty: string; groupings: Grouping[] }> = {
   queried: { label: 'Top domains', what: 'Queries', empty: 'No queries recorded', groupings: ['names', 'domain'] },
   nxdomain: { label: 'NXDOMAIN', what: 'NXDOMAIN answers', empty: 'No NXDOMAIN answers', groupings: ['names', 'domain', 'pattern'] },
   servfail: { label: 'SERVFAIL', what: 'SERVFAIL answers', empty: 'No SERVFAIL answers', groupings: ['names', 'domain'] },
+  nxdomain_clients: { label: 'Clients', what: 'NXDOMAIN answers', empty: 'No client got NXDOMAIN answers', groupings: ['names'] },
 }
 const GROUPING_LABEL: Record<Grouping, string> = { names: 'Names', domain: 'Registered domain', pattern: 'Pattern' }
 const PATTERNS: Record<string, string> = {
@@ -116,14 +117,16 @@ export default function AnalyticsPage() {
       { replace: true },
     )
   const preset = (params.get('range') ?? '7d') as Preset
-  const k = params.get('kind')
-  const view: View = k === 'nxdomain' || k === 'servfail' ? k : 'queried'
+  // Client tracking off: no Clients tab, and links to it land on NXDOMAIN.
+  const tracking = useSettings().data?.analytics_client_tracking ?? false
+  const k = params.get('kind') ?? ''
+  const view: View = k === 'nxdomain_clients' && !tracking ? 'nxdomain' : Object.hasOwn(VIEWS, k) ? (k as View) : 'queried'
   const grouped = params.get('grouped') === '1'
   const nodeId = params.get('node') ?? ''
   const limit = Number(params.get('limit')) || 100
   const cmp = params.get('cmp') !== '0'
   const g = params.get('group')
-  const group: AnalyticsQuery['group'] = view !== 'queried' && g === 'domain' ? g : view === 'nxdomain' && g === 'pattern' ? g : undefined
+  const group: AnalyticsQuery['group'] = view !== 'queried' && (g === 'domain' || g === 'pattern') && VIEWS[view].groupings.includes(g) ? g : undefined
   const gkey = (group && params.get('gkey')) || undefined
   const grouping: Grouping = view === 'queried' ? (grouped ? 'domain' : 'names') : (group ?? 'names')
   const [openName, setOpenName] = useState('')
@@ -224,7 +227,7 @@ export default function AnalyticsPage() {
     { key: 'rank', header: '#', sortValue: (r) => r.rank, cell: (r) => <span className="text-muted-foreground">{r.rank}</span> },
     {
       key: 'name',
-      header: grouped && view === 'queried' ? 'Registered domain' : 'Name',
+      header: view === 'nxdomain_clients' ? 'Client' : grouped && view === 'queried' ? 'Registered domain' : 'Name',
       className: 'whitespace-normal',
       sortValue: (r) => r.name,
       cell: (r) => nameCell(r.name),
@@ -263,14 +266,18 @@ export default function AnalyticsPage() {
       ),
     },
   ]
-  const rcodeBase = view === 'queried' ? 0 : (data?.by_rcode[view === 'nxdomain' ? 'NXDOMAIN' : 'SERVFAIL'] ?? 0)
+  const rcodeBase = view === 'queried' ? 0 : (data?.by_rcode[view === 'servfail' ? 'SERVFAIL' : 'NXDOMAIN'] ?? 0)
   const notItemised = group && data?.itemised !== undefined ? rcodeBase - data.itemised : 0
 
   return (
     <>
       <PageHeader
         title="Analytics"
-        description="Most-queried domains, failing names, and query mix across the fleet. No client addresses are collected."
+        description={
+          tracking
+            ? 'Most-queried domains, failing names, the clients behind them, and query mix across the fleet.'
+            : 'Most-queried domains, failing names, and query mix across the fleet. No client addresses are collected.'
+        }
         actions={
           <Button variant="outline" size="sm" asChild disabled={!valid}>
             <a href={valid ? api.analytics.csvUrl(q) : undefined} download>
@@ -448,29 +455,33 @@ export default function AnalyticsPage() {
             <Tabs value={view} onValueChange={(v) => set({ kind: v === 'queried' ? undefined : v, gkey: undefined })}>
               <div className="flex flex-wrap items-center gap-2">
                 <TabsList aria-label="List">
-                  {Object.entries(VIEWS).map(([k, v]) => (
-                    <TabsTrigger key={k} value={k} className="px-3">
-                      {v.label}
-                    </TabsTrigger>
-                  ))}
-                </TabsList>
-                <Select
-                  value={grouping}
-                  onValueChange={(v) =>
-                    view === 'queried' ? set({ grouped: v === 'domain' ? '1' : undefined }) : set({ group: v === 'names' ? undefined : v, gkey: undefined })
-                  }
-                >
-                  <SelectTrigger size="sm" className="w-48" aria-label="Group by">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {VIEWS[view].groupings.map((g) => (
-                      <SelectItem key={g} value={g}>
-                        {g === 'names' ? 'Each name' : `By ${GROUPING_LABEL[g].toLowerCase()}`}
-                      </SelectItem>
+                  {Object.entries(VIEWS)
+                    .filter(([k]) => tracking || k !== 'nxdomain_clients')
+                    .map(([k, v]) => (
+                      <TabsTrigger key={k} value={k} className="px-3">
+                        {v.label}
+                      </TabsTrigger>
                     ))}
-                  </SelectContent>
-                </Select>
+                </TabsList>
+                {VIEWS[view].groupings.length > 1 && (
+                  <Select
+                    value={grouping}
+                    onValueChange={(v) =>
+                      view === 'queried' ? set({ grouped: v === 'domain' ? '1' : undefined }) : set({ group: v === 'names' ? undefined : v, gkey: undefined })
+                    }
+                  >
+                    <SelectTrigger size="sm" className="w-48" aria-label="Group by">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {VIEWS[view].groupings.map((g) => (
+                        <SelectItem key={g} value={g}>
+                          {g === 'names' ? 'Each name' : `By ${GROUPING_LABEL[g].toLowerCase()}`}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
                 <Select value={String(limit)} onValueChange={(v) => set({ limit: v === '100' ? undefined : v })}>
                   <SelectTrigger size="sm" className="ml-auto w-28" aria-label="Rows">
                     <SelectValue />
@@ -492,15 +503,17 @@ export default function AnalyticsPage() {
               </Button>
             )}
             <CardDescription>
-              {view === 'queried'
-                ? grouped
-                  ? 'Grouped by registered domain (www.example.com and api.example.com count as example.com).'
-                  : 'Exact query names.'
-                : gkey
-                  ? `Names in ${gkey}. ${group === 'pattern' ? (PATTERNS[gkey] ?? '') : ''}`
-                  : group
-                    ? `${fmtNumber(data?.groups_total ?? 0)} ${group === 'pattern' ? 'patterns' : 'registered domains'}; pick one to see its names. Share is of all ${view.toUpperCase()} answers.`
-                    : `Names answered with ${view.toUpperCase()}; share is of all ${view.toUpperCase()} answers.`}{' '}
+              {view === 'nxdomain_clients'
+                ? 'Client addresses (IPv6 per /64) by NXDOMAIN answers; share is of all NXDOMAIN answers. Each node keeps its top 100 a day, for 30 days.'
+                : view === 'queried'
+                  ? grouped
+                    ? 'Grouped by registered domain (www.example.com and api.example.com count as example.com).'
+                    : 'Exact query names.'
+                  : gkey
+                    ? `Names in ${gkey}. ${group === 'pattern' ? (PATTERNS[gkey] ?? '') : ''}`
+                    : group
+                      ? `${fmtNumber(data?.groups_total ?? 0)} ${group === 'pattern' ? 'patterns' : 'registered domains'}; pick one to see its names. Share is of all ${view.toUpperCase()} answers.`
+                      : `Names answered with ${view.toUpperCase()}; share is of all ${view.toUpperCase()} answers.`}{' '}
               {!group || gkey ? 'Pick a name to see its trend.' : ''}
               {notItemised > 0 && (
                 <>
