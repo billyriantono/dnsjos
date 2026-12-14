@@ -667,9 +667,11 @@ Common fields:
   `output`/`postrouting`) never reach them. Excluding upstream addresses would let clients
   bypass interception by querying them directly.
 * `interfaces` limits interception to traffic arriving on those interfaces (empty = all).
-* `disable_rp_filter` (TProxy mode) sets `/proc/sys/net/ipv4/conf/*/rp_filter` (or only the
-  configured interfaces) to `0` and records the previous values in
-  `/var/lib/dnsjos/dnsjos-tproxy-rpfilter.state`, so removing the rules restores them.
+* `disable_rp_filter` (TProxy mode) sets `/proc/sys/net/ipv4/conf/*/rp_filter` (or only
+  `all` plus the configured interfaces: the kernel uses the max of the two) to `0` and
+  records each file's previous value the first time it is changed in
+  `/var/lib/dnsjos/dnsjos-tproxy-rpfilter.state`, so removing the rules restores them,
+  including interfaces added to the list later.
   FBF/VRF traffic commonly fails the reverse-path check. It is opt-in because it weakens
   uRPF on the node.
 
@@ -710,9 +712,10 @@ with FBF/VRF policy routing, or a node that is not in the return path). Componen
   then `tproxy ip to :<port> meta mark set 0x5315 accept` (and the IPv6 equivalent).
 * The mark drives policy routing installed by the apply script: `ip rule add fwmark
   0x5315/0xffffffff lookup 5315 priority 100` and `ip route add local 0.0.0.0/0 dev lo
-  table 5315` (plus the `ip -6` equivalents). Priority 100 keeps it ahead of a typical FBF
-  profile while staying clear of the `local` table; table 5315 is private to DnsJos and
-  flushed on removal.
+  table 5315` (plus the `ip -6` equivalents wherever IPv6 works on `lo`; there a failure
+  fails the apply). Priority 100 keeps it ahead of a typical FBF profile while staying
+  clear of the `local` table; table 5315 is private to DnsJos and flushed on removal and
+  by a redirect-mode apply, so switching modes leaves nothing behind.
 * The relay forwards each query to the loopback dnsdist listener with a **PROXY protocol
   v2** header carrying the client and original destination address. The DNS transaction ID
   is rewritten to a relay-unique value and restored on the answer, so concurrent clients
@@ -734,7 +737,7 @@ with FBF/VRF policy routing, or a node that is not in the return path). Componen
   unit runs the same `dnsjos-agent` binary that the upgrade replaces.
 * Every heartbeat carries `tproxy` (`api.TProxyStatus`): mode, port, whether the nft
   table is loaded, whether the relay unit is active, whether the fwmark rule and table
-  5315 route exist, the nft counter totals, and a combined error. The node page shows
+  5315 route exist (IPv4, and IPv6 where it works on `lo`), the nft counter totals, and a combined error. The node page shows
   these as nft/relay/policy badges plus a hit counter, so an operator can see both unit
   health and whether real traffic is reaching the interception path without shell access.
   A direct query to the interception port does not traverse the port-53 TPROXY rule and
